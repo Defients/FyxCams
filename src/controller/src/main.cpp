@@ -16,6 +16,7 @@
 #include "fyxcam/common/instance.hpp"
 #include "fyxcam/common/logging.hpp"
 #include "fyxcam/common/paths.hpp"
+#include "fyxcam/transport/frame_transport.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -33,6 +34,7 @@ namespace {
 // ---------------------------------------------------------------------------
 constexpr int IDC_INSTANCE_LIST = 100;
 constexpr int IDC_NEW_INSTANCE = 101;
+constexpr int IDC_NEW_INSTANCE_MENU = 112;
 constexpr int IDC_SOURCE_TYPE = 102;
 constexpr int IDC_SOURCE_PARAM_LABEL = 103;
 constexpr int IDC_SOURCE_PARAM = 104;
@@ -48,6 +50,7 @@ constexpr int IDM_TRAY_OPEN = 200;
 constexpr int IDM_TRAY_START = 201;
 constexpr int IDM_TRAY_STOP = 202;
 constexpr int IDM_TRAY_EXIT = 203;
+constexpr int IDM_DELETE_INSTANCE = 204;
 
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT_PTR POLL_TIMER_ID = 1;
@@ -382,6 +385,63 @@ void refresh_instance_list(const std::wstring& select_after) {
     update_status();
 }
 
+// Deletes the selected instance: stops its capture first, then removes the
+// instance directory (config + logs) and any transport backing files.
+// Destructive, so it confirms first.
+void delete_selected_instance() {
+    if (g_state.selected_instance.empty()) {
+        return;
+    }
+    const std::wstring instance_id = g_state.selected_instance;
+    const std::wstring prompt = L"Delete instance '" + instance_id +
+        L"'? This permanently removes its configuration and logs.";
+    if (MessageBoxW(g_state.hwnd, prompt.c_str(), L"FyxCam delete instance",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+
+    if (is_instance_running(instance_id)) {
+        stop_capture(instance_id);
+    }
+
+    const fyxcam::AppPaths paths = fyxcam::resolve_app_paths(instance_id);
+    std::error_code ec;
+    std::filesystem::remove_all(paths.instance_root, ec);
+    if (ec) {
+        MessageBoxW(g_state.hwnd, L"Could not fully remove the instance folder. It may still be in use.",
+                    L"FyxCam", MB_ICONWARNING | MB_OK);
+    }
+    // Transport backing files are keyed by instance id; remove best-effort.
+    const fyxcam::transport::TransportIdentity identity =
+        fyxcam::transport::make_transport_identity(paths, instance_id);
+    std::filesystem::remove(identity.backing_file, ec);
+
+    g_state.processes.erase(instance_id);
+    g_state.selected_instance.clear();
+    refresh_instance_list(L"");
+}
+
+void show_new_instance_menu(HWND arrow_button) {
+    HMENU menu = CreatePopupMenu();
+    if (menu == nullptr) {
+        return;
+    }
+    std::wstring delete_label = L"Delete instance";
+    if (!g_state.selected_instance.empty()) {
+        delete_label += L" '" + g_state.selected_instance + L"'";
+    }
+    AppendMenuW(menu, MF_STRING, IDM_DELETE_INSTANCE, delete_label.c_str());
+    if (g_state.selected_instance.empty()) {
+        EnableMenuItem(menu, IDM_DELETE_INSTANCE, MF_GRAYED);
+    }
+
+    RECT rect{};
+    GetWindowRect(arrow_button, &rect);
+    SetForegroundWindow(g_state.hwnd);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, rect.left, rect.bottom, 0, g_state.hwnd, nullptr);
+    DestroyMenu(menu);
+}
+
 void create_new_instance() {
     const std::vector<std::wstring> existing = scan_instances();
     std::wstring candidate;
@@ -542,8 +602,12 @@ void build_controls(HWND hwnd) {
     create_label(L"Instances", 10, 8, 120, hwnd);
     g_state.instance_list = create_control(L"LISTBOX", L"", WS_VSCROLL | LBS_NOTIFY | WS_BORDER,
                                            10, 26, 130, 196, IDC_INSTANCE_LIST, hwnd);
+    // Split-button look: the action button and its dropdown arrow are two
+    // flush-adjacent push buttons reading as one control.
     create_control(L"BUTTON", L"New instance", BS_PUSHBUTTON,
-                   10, 228, 130, 24, IDC_NEW_INSTANCE, hwnd);
+                   10, 228, 106, 24, IDC_NEW_INSTANCE, hwnd);
+    create_control(L"BUTTON", L"\u25BC", BS_PUSHBUTTON,
+                   116, 228, 24, 24, IDC_NEW_INSTANCE_MENU, hwnd);
 
     const int px = 155;   // right panel x
     const int pw = 295;   // right panel width
@@ -615,6 +679,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         }
         if (id == IDC_NEW_INSTANCE) {
             create_new_instance();
+            return 0;
+        }
+        if (id == IDC_NEW_INSTANCE_MENU) {
+            show_new_instance_menu(reinterpret_cast<HWND>(lparam));
+            return 0;
+        }
+        if (id == IDM_DELETE_INSTANCE) {
+            delete_selected_instance();
             return 0;
         }
         if (id == IDC_SAVE) {
