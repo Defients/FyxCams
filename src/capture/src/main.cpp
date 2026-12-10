@@ -1,4 +1,5 @@
 #include "fyxcam/capture/capture_session.hpp"
+#include "fyxcam/camera/virtual_camera.hpp"
 #include "fyxcam/common/config.hpp"
 #include "fyxcam/common/instance.hpp"
 #include "fyxcam/common/logging.hpp"
@@ -105,6 +106,7 @@ bool write_bmp(const std::filesystem::path& path, const fyxcam::transport::Frame
 int wmain(int argc, wchar_t** argv) {
     std::wstring instance_id = L"default";
     bool smoke_test = false;
+    bool register_camera = false;
     bool monitor_override = false;
     std::uint32_t monitor_index = 0;
     bool window_override = false;
@@ -134,6 +136,10 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (argument == L"--smoke-test") {
             smoke_test = true;
+            continue;
+        }
+        if (argument == L"--camera") {
+            register_camera = true;
             continue;
         }
         std::wstring value;
@@ -255,6 +261,18 @@ int wmain(int argc, wchar_t** argv) {
                    << L" @" << config.output.fps << L"fps from "
                    << (config.source.type == fyxcam::CaptureSourceType::monitor ? L"monitor" : L"window") << L"\n";
 
+        std::unique_ptr<fyxcam::camera::IVirtualCamera> virtual_camera;
+        if (register_camera) {
+            std::wstring camera_error;
+            virtual_camera = fyxcam::camera::create_virtual_camera(config, camera_error);
+            if (virtual_camera == nullptr || FAILED(virtual_camera->start())) {
+                std::wcerr << L"FyxCam error: could not register virtual camera: " << camera_error << L"\n";
+                session->stop();
+                return 3;
+            }
+            std::wcout << L"FyxCam virtual camera registered: " << config.device_name << L"\n";
+        }
+
         SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
         const auto start_time = std::chrono::steady_clock::now();
 
@@ -335,6 +353,9 @@ int wmain(int argc, wchar_t** argv) {
         const double seconds = std::chrono::duration<double>(elapsed).count();
         const std::uint64_t written = session->frames_written();
         session->stop();
+        if (virtual_camera != nullptr) {
+            virtual_camera->remove();
+        }
 
         std::wcout << L"FyxCam capture stats: " << written << L" frames in " << seconds << L"s"
                    << L" (avg " << (seconds > 0.0 ? static_cast<double>(written) / seconds : 0.0) << L" fps)\n";

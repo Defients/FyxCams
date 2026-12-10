@@ -59,18 +59,26 @@ target_include_directories(fyxcam_capture PUBLIC src/capture/include)
 target_link_libraries(fyxcam_capture PUBLIC fyxcam_common fyxcam_transport)
 target_link_libraries(fyxcam_capture PRIVATE d3d11 dxgi coremessaging windowsapp)
 
+add_library(fyxcam_camera STATIC
+    src/camera/src/virtual_camera.cpp
+)
+fyxcam_configure_target(fyxcam_camera)
+target_include_directories(fyxcam_camera PUBLIC src/camera/include)
+target_link_libraries(fyxcam_camera PUBLIC fyxcam_common fyxcam_transport)
+target_link_libraries(fyxcam_camera PRIVATE mfplat mfuuid mfsensorgroup)
+
 add_executable(FyxCam.Controller WIN32
     src/controller/src/main.cpp
 )
 fyxcam_configure_target(FyxCam.Controller)
-target_link_libraries(FyxCam.Controller PRIVATE fyxcam_common fyxcam_transport fyxcam_capture)
+target_link_libraries(FyxCam.Controller PRIVATE fyxcam_common fyxcam_transport fyxcam_capture fyxcam_camera)
 set_target_properties(FyxCam.Controller PROPERTIES OUTPUT_NAME "FyxCam.Controller")
 
 add_executable(FyxCam.Capture
     src/capture/src/main.cpp
 )
 fyxcam_configure_target(FyxCam.Capture)
-target_link_libraries(FyxCam.Capture PRIVATE fyxcam_common fyxcam_transport fyxcam_capture)
+target_link_libraries(FyxCam.Capture PRIVATE fyxcam_common fyxcam_transport fyxcam_capture fyxcam_camera)
 set_target_properties(FyxCam.Capture PROPERTIES OUTPUT_NAME "FyxCam.Capture")
 
 add_library(FyxCam.MFSource SHARED
