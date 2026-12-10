@@ -4,3 +4,8 @@ out/
 *.user
 *.suo
 *.log
+
+# frame dump artifacts
+/0/
+/2/
+*.bmp
