@@ -616,6 +616,9 @@ std::unique_ptr<ICaptureSession> create_capture_session(
         error_message = L"FyxCam capture output dimensions are invalid";
         return nullptr;
     }
+    if (config.source.type == CaptureSourceType::webcam) {
+        return create_webcam_session(config, frame_writer);
+    }
     return std::make_unique<WgcCaptureSession>(config, frame_writer);
 }
 

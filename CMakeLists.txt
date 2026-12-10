@@ -53,11 +53,12 @@ target_link_libraries(fyxcam_transport PUBLIC fyxcam_common)
 
 add_library(fyxcam_capture STATIC
     src/capture/src/capture_session.cpp
+    src/capture/src/webcam_session.cpp
 )
 fyxcam_configure_target(fyxcam_capture)
 target_include_directories(fyxcam_capture PUBLIC src/capture/include)
 target_link_libraries(fyxcam_capture PUBLIC fyxcam_common fyxcam_transport)
-target_link_libraries(fyxcam_capture PRIVATE d3d11 dxgi coremessaging windowsapp)
+target_link_libraries(fyxcam_capture PRIVATE d3d11 dxgi coremessaging windowsapp mf mfplat mfreadwrite mfuuid)
 
 add_library(fyxcam_camera STATIC
     src/camera/src/virtual_camera.cpp

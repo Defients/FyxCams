@@ -19,6 +19,7 @@ public:
 enum class CaptureSourceType {
     monitor,
     window,
+    webcam,
 };
 
 enum class CameraBackend {
@@ -46,10 +47,15 @@ struct WindowSourceConfig {
     std::wstring process_name;
 };
 
+struct WebcamSourceConfig {
+    std::wstring device_name_filter;
+};
+
 struct CaptureSourceConfig {
     CaptureSourceType type = CaptureSourceType::monitor;
     MonitorSourceConfig monitor;
     WindowSourceConfig window;
+    WebcamSourceConfig webcam;
 };
 
 struct OutputConfig {

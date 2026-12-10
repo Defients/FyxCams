@@ -439,6 +439,7 @@ std::string escape_json_string(std::string_view value) {
 CaptureSourceType parse_source_type(const std::wstring& value) {
     if (value == L"monitor") return CaptureSourceType::monitor;
     if (value == L"window") return CaptureSourceType::window;
+    if (value == L"webcam") return CaptureSourceType::webcam;
     throw ConfigError("source.type must be 'monitor' or 'window'");
 }
 
@@ -577,7 +578,7 @@ std::string config_to_json(const InstanceConfig& config) {
     output << "  \"instanceId\": \"" << escape_json_string(utf8_from_wide(config.instance_id)) << "\",\n";
     output << "  \"deviceName\": \"" << escape_json_string(utf8_from_wide(config.device_name)) << "\",\n";
     output << "  \"source\": {\n";
-    output << "    \"type\": \"" << (config.source.type == CaptureSourceType::monitor ? "monitor" : "window") << "\",\n";
+    output << "    \"type\": \"" << (config.source.type == CaptureSourceType::monitor ? "monitor" : config.source.type == CaptureSourceType::webcam ? "webcam" : "window") << "\",\n";
     output << "    \"monitor\": {\n";
     output << "      \"index\": " << config.source.monitor.index << ",\n";
     output << "      \"deviceName\": \"" << escape_json_string(utf8_from_wide(config.source.monitor.device_name)) << "\"\n";

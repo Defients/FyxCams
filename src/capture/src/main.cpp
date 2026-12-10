@@ -114,6 +114,8 @@ int wmain(int argc, wchar_t** argv) {
     bool monitor_override = false;
     std::uint32_t monitor_index = 0;
     bool window_override = false;
+    bool webcam_override = false;
+    std::wstring webcam_hint;
     std::wstring window_hint;
     bool size_override = false;
     std::uint32_t width_override = 0;
@@ -166,6 +168,15 @@ int wmain(int argc, wchar_t** argv) {
             if (!require_value(value)) { return 2; }
             window_override = true;
             window_hint = value;
+            continue;
+        }
+        if (argument == L"--webcam") {
+            webcam_override = true;
+            // Optional device name filter: consume the next token only if it
+            // is not another flag.
+            if (i + 1 < argc && argv[i + 1][0] != L'-') {
+                webcam_hint = argv[++i];
+            }
             continue;
         }
         if (argument == L"--width") {
@@ -221,6 +232,10 @@ int wmain(int argc, wchar_t** argv) {
             config.source.type = fyxcam::CaptureSourceType::window;
             config.source.window.hwnd = 0;
             config.source.window.title_hint = window_hint;
+        }
+        if (webcam_override) {
+            config.source.type = fyxcam::CaptureSourceType::webcam;
+            config.source.webcam.device_name_filter = webcam_hint;
         }
         if (size_override) {
             config.output.width = width_override;

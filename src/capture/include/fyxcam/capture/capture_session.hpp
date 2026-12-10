@@ -33,4 +33,8 @@ public:
     transport::IFrameTransportWriter& frame_writer,
     std::wstring& error_message);
 
+[[nodiscard]] std::unique_ptr<ICaptureSession> create_webcam_session(
+    const InstanceConfig& config,
+    transport::IFrameTransportWriter& frame_writer);
+
 } // namespace fyxcam::capture
