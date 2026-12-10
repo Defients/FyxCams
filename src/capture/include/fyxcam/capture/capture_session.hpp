@@ -22,6 +22,8 @@ public:
     virtual HRESULT start() = 0;
     virtual HRESULT stop() = 0;
     virtual CaptureState state() const = 0;
+    virtual std::uint64_t frames_written() const = 0;
+    virtual std::wstring last_error() const = 0;
 };
 
 // Implemented in Phase 2 using Windows.Graphics.Capture. DXGI Desktop

@@ -57,6 +57,7 @@ add_library(fyxcam_capture STATIC
 fyxcam_configure_target(fyxcam_capture)
 target_include_directories(fyxcam_capture PUBLIC src/capture/include)
 target_link_libraries(fyxcam_capture PUBLIC fyxcam_common fyxcam_transport)
+target_link_libraries(fyxcam_capture PRIVATE d3d11 dxgi coremessaging windowsapp)
 
 add_executable(FyxCam.Controller WIN32
     src/controller/src/main.cpp

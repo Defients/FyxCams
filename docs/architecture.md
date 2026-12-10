@@ -255,3 +255,56 @@ These interfaces keep capture, IPC, camera registration, and UI independently te
 - Multi-GPU optimizations beyond correct device selection/copying.
 - Dynamic resolution/framerate renegotiation while streaming.
 - Recording, streaming, scene composition, audio, and effects.
+
+## Phase 2 implementation notes (capture core)
+
+Status: implemented and verified on Windows 11 with MSVC 19.51 / SDK 10.0.26100.
+
+### Frame transport
+
+`src/transport/src/frame_transport.cpp` implements the seqlock transport over
+file-backed memory mappings exactly as designed above. Two hard-won details:
+
+- Reader-side sequence reads must use plain volatile loads, never
+  `InterlockedCompareExchange64`. The `CMPXCHG` instruction writes back to
+  memory even when the comparison fails, so it faults immediately on the
+  reader's read-only mapping.
+- The backing file ACL (owner user full control, LOCAL SERVICE read) only
+  applies when the file is first created; stale files keep their old ACL.
+
+### Windows.Graphics.Capture producer
+
+`src/capture/src/capture_session.cpp` implements monitor and window capture:
+
+- The capture thread owns a `DispatcherQueue` (required for
+  `GraphicsCaptureItem.Closed` delivery) and pumps messages until stop.
+- `Direct3D11CaptureFramePool::CreateFreeThreaded` is sized to the configured
+  output resolution, so WGC scales source content on the GPU for free. Aspect
+  ratio is not preserved in v1 (stretch); documented limitation.
+- The frame-arrived callback drains every queued frame and processes only the
+  newest one, then decimates to the configured frame rate with a 10% jitter
+  allowance. WGC only delivers frames when screen content actually changes,
+  so measured capture fps on a static desktop is below the target rate by
+  design; the virtual camera in Phase 3 paces output independently.
+- Pixels reach CPU memory through one `CopyResource` into a staging texture
+  plus a row-copy that drops the GPU row pitch.
+- Teardown order is significant: close the capture session, revoke event
+  handlers, and only then close the frame pool. Revoking a handler after the
+  pool is closed fast-fails inside the Windows runtime and kills the process.
+- `IsCursorCaptureEnabled` / `IsBorderRequired` are set defensively because
+  they throw on older Windows 10 builds.
+
+### Test harness
+
+`FyxCam.Capture.exe` grew a verification CLI:
+
+```text
+--monitor <i> / --window <title>   source override
+--width/--height/--fps <n>         output override
+--dump-frames <dir> --frames <n>   write captured frames as BMP files
+--run-seconds <n>                  timed run with frame statistics
+```
+
+Verified live: 1920x1080@60 and 1280x720@30 monitor capture, window capture
+by title substring, BMP dumps visually confirmed as correct screen content
+with correct colors and scaling, clean process shutdown (exit code 0).

@@ -1,20 +1,103 @@
+#include "fyxcam/capture/capture_session.hpp"
 #include "fyxcam/common/config.hpp"
 #include "fyxcam/common/instance.hpp"
 #include "fyxcam/common/logging.hpp"
 #include "fyxcam/common/paths.hpp"
+#include "fyxcam/transport/frame_transport.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
+
+#include <windows.h>
 
 namespace {
 
+std::atomic<bool> g_stop_requested{false};
+
+BOOL WINAPI console_ctrl_handler(DWORD control_type) {
+    if (control_type == CTRL_C_EVENT || control_type == CTRL_BREAK_EVENT || control_type == CTRL_CLOSE_EVENT) {
+        g_stop_requested.store(true);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 void print_usage() {
-    std::wcout << L"FyxCam Capture Producer (Phase 1 skeleton)\n"
-               << L"Usage: FyxCam.Capture.exe [--instance <id>] [--smoke-test] [--help]\n"
-               << L"  --instance <id>  Select an isolated FyxCam instance (default: default)\n"
-               << L"  --smoke-test     Load config and exit successfully\n"
-               << L"  --help           Show this help\n";
+    std::wcout << L"FyxCam Capture Producer\n"
+               << L"Usage: FyxCam.Capture.exe [--instance <id>] [options]\n"
+               << L"  --instance <id>     Select an isolated FyxCam instance (default: default)\n"
+               << L"  --monitor <index>   Override source: capture monitor index\n"
+               << L"  --window <title>    Override source: capture window whose title contains this text\n"
+               << L"  --width <px>        Override output width\n"
+               << L"  --height <px>       Override output height\n"
+               << L"  --fps <n>           Override output frame rate\n"
+               << L"  --dump-frames <dir> Write captured frames as BMP files into a directory\n"
+               << L"  --frames <n>        Number of frames to dump (default: 30)\n"
+               << L"  --run-seconds <n>   Run for n seconds then print stats and exit (default: unlimited)\n"
+               << L"  --smoke-test        Load config and exit successfully\n"
+               << L"  --help              Show this help\n";
+}
+
+// Writes a tight-packed BGRA32 frame as a bottom-up 32bpp BMP. BMP scanlines of
+// 32bpp BI_RGB bitmaps are BGRX in memory order, which matches BGRA exactly.
+bool write_bmp(const std::filesystem::path& path, const fyxcam::transport::FrameCopy& frame) {
+    if (frame.width == 0 || frame.height == 0 ||
+        frame.payload.size() < static_cast<std::size_t>(frame.width) * frame.height * 4u) {
+        return false;
+    }
+
+    const std::uint32_t row_bytes = frame.width * 4u;
+    const std::uint32_t image_bytes = row_bytes * frame.height;
+    const std::uint32_t file_bytes = 14u + 40u + image_bytes;
+
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    if (!stream) {
+        return false;
+    }
+
+    auto write_u16 = [&stream](std::uint16_t value) {
+        stream.put(static_cast<char>(value & 0xFFu));
+        stream.put(static_cast<char>((value >> 8u) & 0xFFu));
+    };
+    auto write_u32 = [&stream](std::uint32_t value) {
+        stream.put(static_cast<char>(value & 0xFFu));
+        stream.put(static_cast<char>((value >> 8u) & 0xFFu));
+        stream.put(static_cast<char>((value >> 16u) & 0xFFu));
+        stream.put(static_cast<char>((value >> 24u) & 0xFFu));
+    };
+
+    // BITMAPFILEHEADER
+    stream.put('B');
+    stream.put('M');
+    write_u32(file_bytes);
+    write_u16(0);
+    write_u16(0);
+    write_u32(14u + 40u);
+
+    // BITMAPINFOHEADER
+    write_u32(40u);
+    write_u32(frame.width);
+    write_u32(frame.height); // positive: bottom-up rows
+    write_u16(1u);
+    write_u16(32u);
+    write_u32(0u); // BI_RGB
+    write_u32(image_bytes);
+    write_u32(2835u);
+    write_u32(2835u);
+    write_u32(0u);
+    write_u32(0u);
+
+    for (std::uint32_t row = frame.height; row-- > 0;) {
+        const auto* source = frame.payload.data() + static_cast<std::size_t>(row) * frame.stride_bytes;
+        stream.write(reinterpret_cast<const char*>(source), row_bytes);
+    }
+    return static_cast<bool>(stream);
 }
 
 } // namespace
@@ -22,9 +105,29 @@ void print_usage() {
 int wmain(int argc, wchar_t** argv) {
     std::wstring instance_id = L"default";
     bool smoke_test = false;
+    bool monitor_override = false;
+    std::uint32_t monitor_index = 0;
+    bool window_override = false;
+    std::wstring window_hint;
+    bool size_override = false;
+    std::uint32_t width_override = 0;
+    std::uint32_t height_override = 0;
+    std::uint32_t fps_override = 0;
+    std::filesystem::path dump_dir;
+    std::uint32_t frames_to_dump = 30;
+    std::uint32_t run_seconds = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::wstring argument = argv[i];
+        auto require_value = [&](std::wstring& value) -> bool {
+            if (i + 1 >= argc) {
+                std::wcerr << L"FyxCam error: " << argument << L" requires a value\n";
+                return false;
+            }
+            value = argv[++i];
+            return true;
+        };
+
         if (argument == L"--help" || argument == L"-h") {
             print_usage();
             return 0;
@@ -33,12 +136,54 @@ int wmain(int argc, wchar_t** argv) {
             smoke_test = true;
             continue;
         }
+        std::wstring value;
         if (argument == L"--instance") {
-            if (i + 1 >= argc) {
-                std::wcerr << L"FyxCam error: --instance requires a value\n";
-                return 2;
-            }
-            instance_id = argv[++i];
+            if (!require_value(value)) { return 2; }
+            instance_id = value;
+            continue;
+        }
+        if (argument == L"--monitor") {
+            if (!require_value(value)) { return 2; }
+            monitor_override = true;
+            monitor_index = static_cast<std::uint32_t>(std::wcstoul(value.c_str(), nullptr, 10));
+            continue;
+        }
+        if (argument == L"--window") {
+            if (!require_value(value)) { return 2; }
+            window_override = true;
+            window_hint = value;
+            continue;
+        }
+        if (argument == L"--width") {
+            if (!require_value(value)) { return 2; }
+            size_override = true;
+            width_override = static_cast<std::uint32_t>(std::wcstoul(value.c_str(), nullptr, 10));
+            continue;
+        }
+        if (argument == L"--height") {
+            if (!require_value(value)) { return 2; }
+            size_override = true;
+            height_override = static_cast<std::uint32_t>(std::wcstoul(value.c_str(), nullptr, 10));
+            continue;
+        }
+        if (argument == L"--fps") {
+            if (!require_value(value)) { return 2; }
+            fps_override = static_cast<std::uint32_t>(std::wcstoul(value.c_str(), nullptr, 10));
+            continue;
+        }
+        if (argument == L"--dump-frames") {
+            if (!require_value(value)) { return 2; }
+            dump_dir = value;
+            continue;
+        }
+        if (argument == L"--frames") {
+            if (!require_value(value)) { return 2; }
+            frames_to_dump = static_cast<std::uint32_t>(std::wcstoul(value.c_str(), nullptr, 10));
+            continue;
+        }
+        if (argument == L"--run-seconds") {
+            if (!require_value(value)) { return 2; }
+            run_seconds = static_cast<std::uint32_t>(std::wcstoul(value.c_str(), nullptr, 10));
             continue;
         }
         std::wcerr << L"FyxCam error: unknown argument: " << argument << L"\n";
@@ -48,19 +193,153 @@ int wmain(int argc, wchar_t** argv) {
     try {
         instance_id = fyxcam::normalize_instance_id(instance_id);
         const fyxcam::AppPaths paths = fyxcam::resolve_app_paths(instance_id);
-        const fyxcam::InstanceConfig config = fyxcam::load_config_file(paths.config_file);
+        fyxcam::InstanceConfig config = fyxcam::load_config_file(paths.config_file);
 
         fyxcam::initialize_process_logging(paths.log_dir / L"FyxCam.Capture.log", L"FyxCam.Capture", config.logging.level);
-        fyxcam::process_logger().info(L"FyxCam capture skeleton started for instance '" + instance_id + L"'");
+        fyxcam::process_logger().info(L"FyxCam capture process started for instance '" + instance_id + L"'");
+
+        if (monitor_override) {
+            config.source.type = fyxcam::CaptureSourceType::monitor;
+            config.source.monitor.index = monitor_index;
+            config.source.monitor.device_name.clear();
+        }
+        if (window_override) {
+            config.source.type = fyxcam::CaptureSourceType::window;
+            config.source.window.hwnd = 0;
+            config.source.window.title_hint = window_hint;
+        }
+        if (size_override) {
+            config.output.width = width_override;
+            config.output.height = height_override;
+        }
+        if (fps_override != 0) {
+            config.output.fps = fps_override;
+        }
+        // The WGC capture path produces BGRA32 in v1 regardless of the
+        // configured camera format; conversion happens downstream if needed.
+        config.output.pixel_format = fyxcam::PixelFormat::bgra32;
+        config.validate();
 
         if (smoke_test) {
             std::wcout << L"FyxCam capture configuration is valid for instance '" << instance_id << L"'\n";
             return 0;
         }
 
-        std::wcerr << L"FyxCam capture engine is implemented in Phase 2\n";
-        fyxcam::process_logger().warning(L"Capture engine requested before Phase 2 implementation");
-        return 3;
+        const fyxcam::transport::TransportIdentity identity = fyxcam::transport::make_transport_identity(paths, instance_id);
+        std::wstring transport_error;
+        auto writer = fyxcam::transport::create_file_backed_writer(identity, config.output.video_format(), transport_error);
+        if (writer == nullptr) {
+            std::wcerr << L"FyxCam error: " << transport_error << L"\n";
+            return 3;
+        }
+
+        std::wstring capture_error;
+        auto session = fyxcam::capture::create_capture_session(config, *writer, capture_error);
+        if (session == nullptr) {
+            std::wcerr << L"FyxCam error: " << capture_error << L"\n";
+            return 3;
+        }
+
+        const HRESULT start_result = session->start();
+        if (FAILED(start_result)) {
+            const std::wstring detail = session->last_error();
+            std::wcerr << L"FyxCam error: capture failed to start (HRESULT 0x" << std::hex
+                       << static_cast<unsigned long>(start_result) << std::dec << L")";
+            if (!detail.empty()) {
+                std::wcerr << L": " << detail;
+            }
+            std::wcerr << L"\n";
+            return 3;
+        }
+        std::wcout << L"FyxCam capture running: " << config.output.width << L"x" << config.output.height
+                   << L" @" << config.output.fps << L"fps from "
+                   << (config.source.type == fyxcam::CaptureSourceType::monitor ? L"monitor" : L"window") << L"\n";
+
+        SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+        const auto start_time = std::chrono::steady_clock::now();
+
+        if (!dump_dir.empty()) {
+            std::filesystem::create_directories(dump_dir);
+            std::wstring reader_error;
+            auto reader = fyxcam::transport::open_file_backed_reader(identity, reader_error);
+            if (reader == nullptr) {
+                std::wcerr << L"FyxCam error: " << reader_error << L"\n";
+                session->stop();
+                return 3;
+            }
+
+            std::uint64_t last_index = 0;
+            std::uint32_t dumped = 0;
+            const auto deadline = start_time + std::chrono::seconds(60);
+            while (dumped < frames_to_dump && !g_stop_requested.load() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                if (session->state() == fyxcam::capture::CaptureState::failed ||
+                    session->state() == fyxcam::capture::CaptureState::source_lost) {
+                    break;
+                }
+                if (reader->last_frame_index() == last_index) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+                fyxcam::transport::FrameCopy frame;
+                if (FAILED(reader->read_latest(frame))) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+                last_index = frame.frame_index;
+
+                wchar_t filename[64]{};
+                swprintf_s(filename, L"frame-%04u.bmp", dumped + 1);
+                if (!write_bmp(dump_dir / filename, frame)) {
+                    std::wcerr << L"FyxCam error: could not write " << filename << L"\n";
+                    session->stop();
+                    return 3;
+                }
+                ++dumped;
+            }
+
+            const auto elapsed = std::chrono::steady_clock::now() - start_time;
+            const double seconds = std::chrono::duration<double>(elapsed).count();
+            const std::uint64_t written = session->frames_written();
+            session->stop();
+
+            std::wcout << L"FyxCam capture stats: " << written << L" frames in " << seconds << L"s"
+                       << L" (avg " << (seconds > 0.0 ? static_cast<double>(written) / seconds : 0.0)
+                       << L" fps), dumped " << dumped << L" BMP file(s) to " << dump_dir.wstring() << L"\n";
+            return dumped > 0 ? 0 : 4;
+        }
+
+        // Continuous capture mode: run until Ctrl+C, optional time limit, or failure.
+        while (!g_stop_requested.load()) {
+            const auto state = session->state();
+            if (state == fyxcam::capture::CaptureState::failed) {
+                std::wcerr << L"FyxCam error: capture failed: " << session->last_error() << L"\n";
+                session->stop();
+                return 4;
+            }
+            if (state == fyxcam::capture::CaptureState::source_lost) {
+                std::wcerr << L"FyxCam capture source lost; stopping\n";
+                session->stop();
+                return 4;
+            }
+            if (run_seconds != 0) {
+                const auto elapsed = std::chrono::steady_clock::now() - start_time;
+                if (elapsed >= std::chrono::seconds(run_seconds)) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+
+        const auto elapsed = std::chrono::steady_clock::now() - start_time;
+        const double seconds = std::chrono::duration<double>(elapsed).count();
+        const std::uint64_t written = session->frames_written();
+        session->stop();
+
+        std::wcout << L"FyxCam capture stats: " << written << L" frames in " << seconds << L"s"
+                   << L" (avg " << (seconds > 0.0 ? static_cast<double>(written) / seconds : 0.0) << L" fps)\n";
+        fyxcam::process_logger().info(L"FyxCam capture process exiting cleanly");
+        return 0;
     } catch (const std::exception& error) {
         std::cerr << "FyxCam error: " << error.what() << '\n';
         return 2;
