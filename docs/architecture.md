@@ -332,3 +332,28 @@ load the DLL and activate the media source. Next diagnostic steps:
    in the media source constructor, missing MF_EVENT stream events.
 3. Installer path-resolution fallback has a backslash escaping bug at
    src/installer/src/main.cpp find_last_of(L"/") - needs L"\/" repair.
+
+## Phase 3 verification results (2026-12-10)
+
+End-to-end pipeline verified live: screen capture (WGC) -> transport ->
+FrameServer-hosted MF media source -> NV12 conversion -> client app reading
+FyxCam as a standard webcam at 52+ fps with pixel-perfect content (visual BMP
+verification through the full loop). Device enumerates as
+'FyxCam <instance> (Windows Virtual Camera)' in Media Foundation device
+enumeration alongside other software cameras.
+
+Root causes found and fixed during debugging:
+
+1. IMFVirtualCamera::Start was never called after MFCreateVirtualCamera —
+   registration object existed but no device node was ever created.
+2. WRL RuntimeClass only registers the exact interfaces in its template list;
+   QI for IMFMediaSource failed when only IMFMediaSourceEx was listed.
+3. WRL Make did not invoke RuntimeClassInitialize for the activate class;
+   attribute store creation moved to the constructor.
+4. MF_E_REBOOT_REQUIRED (0xC00D7167) returned for device names whose
+   registration crashed FrameServer with earlier broken DLLs; the state does
+   not persist across session-lifetime device re-creation once the DLL is
+   fixed, and no reboot is needed.
+
+Webcam capture source verified: MF device capture feeds the same transport,
+so webcam -> virtual camera rebroadcast works (also screen/window sources).

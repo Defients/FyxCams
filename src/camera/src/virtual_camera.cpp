@@ -72,6 +72,18 @@ public:
             return hr;
         }
 
+        // MFCreateVirtualCamera only creates the registration object; Start
+        // is what actually creates the device node and begins Frame Server
+        // hosting. Passing nullptr means no completion callback — the device
+        // appears asynchronously shortly after.
+        hr = virtual_camera->Start(nullptr);
+        if (FAILED(hr)) {
+            virtual_camera->Remove();
+            state_ = VirtualCameraState::failed;
+            process_logger().error(L"IMFVirtualCamera::Start failed for '" + config_.device_name + L"'");
+            return hr;
+        }
+
         virtual_camera_ = virtual_camera;
         state_ = VirtualCameraState::running;
         process_logger().info(L"FyxCam virtual camera registered: '" + config_.device_name + L"'");
