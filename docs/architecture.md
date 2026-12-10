@@ -381,3 +381,7 @@ Note: Windows unconditionally appends "(Windows Virtual Camera)" to device
 names created through MFCreateVirtualCamera — this is deliberate platform
 behavior documented by Microsoft and cannot be suppressed on this API path.
 The suffix-free alternative is the documented DirectShow fallback backend.
+
+UI automation verification: programmatic button clicks exercised the real
+controller paths — Start click spawned the capture process and the camera
+appeared in live device enumeration; Stop click shut it down cleanly.
