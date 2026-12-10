@@ -381,12 +381,14 @@ private:
             return FAILED(hr) ? hr : E_FAIL;
         }
 
-        // The frame pool is sized to the configured OUTPUT resolution rather
-        // than the source size. WGC scales captured content into the frame
-        // pool size on the GPU, which gives scaling essentially for free.
+        // The frame pool is sized to the SOURCE content size: WGC clips
+        // frames to the pool rather than scaling them, so a smaller pool
+        // would capture only the top-left portion. Scaling to the output
+        // resolution happens in software after readback (bilinear).
+        const auto native_size = item.Size();
         const winrt::Windows::Graphics::SizeInt32 output_size{
-            static_cast<std::int32_t>(config_.output.width),
-            static_cast<std::int32_t>(config_.output.height)};
+            native_size.Width,
+            native_size.Height};
 
         auto frame_pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
             winrt_device,
@@ -398,8 +400,8 @@ private:
         // pixels must round-trip through a staging resource.
         winrt::com_ptr<ID3D11Texture2D> staging_texture;
         D3D11_TEXTURE2D_DESC staging_desc{};
-        staging_desc.Width = config_.output.width;
-        staging_desc.Height = config_.output.height;
+        staging_desc.Width = static_cast<UINT>(native_size.Width);
+        staging_desc.Height = static_cast<UINT>(native_size.Height);
         staging_desc.MipLevels = 1;
         staging_desc.ArraySize = 1;
         staging_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -413,8 +415,10 @@ private:
             return hr;
         }
 
-        const std::size_t row_bytes = static_cast<std::size_t>(config_.output.width) * 4u;
-        std::vector<std::uint8_t> copy_buffer(row_bytes * config_.output.height);
+        const std::size_t row_bytes = static_cast<std::size_t>(native_size.Width) * 4u;
+        std::vector<std::uint8_t> copy_buffer(row_bytes * static_cast<std::size_t>(native_size.Height));
+        const std::size_t out_row_bytes = static_cast<std::size_t>(config_.output.width) * 4u;
+        std::vector<std::uint8_t> scaled_buffer(out_row_bytes * config_.output.height);
 
         LARGE_INTEGER qpc_frequency{};
         QueryPerformanceFrequency(&qpc_frequency);
@@ -518,9 +522,40 @@ private:
             }
             d3d_context->Unmap(staging_texture.get(), 0);
 
+            // Bilinear scale native -> configured output size. Integer math
+            // with 8-bit fractional precision; fast enough at preview sizes
+            // and correct at camera output sizes.
+            const std::uint32_t sw = staging_desc.Width;
+            const std::uint32_t sh = staging_desc.Height;
+            const std::uint32_t dw = config_.output.width;
+            const std::uint32_t dh = config_.output.height;
+            for (std::uint32_t y = 0; y < dh; ++y) {
+                const std::uint32_t sy = (std::min)((y * sh) / dh, sh - 1);
+                const std::uint32_t fy = ((y * sh) % dh) * 256 / dh;
+                const std::uint32_t sy2 = (std::min)(sy + 1, sh - 1);
+                const std::uint8_t* row_a = copy_buffer.data() + static_cast<std::size_t>(sy) * row_bytes;
+                const std::uint8_t* row_b = copy_buffer.data() + static_cast<std::size_t>(sy2) * row_bytes;
+                std::uint8_t* out_row = scaled_buffer.data() + static_cast<std::size_t>(y) * out_row_bytes;
+                for (std::uint32_t x = 0; x < dw; ++x) {
+                    const std::uint32_t sx = (std::min)((x * sw) / dw, sw - 1);
+                    const std::uint32_t fx = ((x * sw) % dw) * 256 / dw;
+                    const std::uint32_t sx2 = (std::min)(sx + 1, sw - 1);
+                    const std::uint8_t* p00 = row_a + sx * 4;
+                    const std::uint8_t* p10 = row_a + sx2 * 4;
+                    const std::uint8_t* p01 = row_b + sx * 4;
+                    const std::uint8_t* p11 = row_b + sx2 * 4;
+                    std::uint8_t* dst = out_row + x * 4;
+                    for (int c = 0; c < 4; ++c) {
+                        const std::uint32_t top = p00[c] * (256 - fx) + p10[c] * fx;
+                        const std::uint32_t bot = p01[c] * (256 - fx) + p11[c] * fx;
+                        dst[c] = static_cast<std::uint8_t>((top * (256 - fy) + bot * fy) >> 16);
+                    }
+                }
+            }
+
             transport::FrameView view;
-            view.payload = copy_buffer.data();
-            view.payload_bytes = copy_buffer.size();
+            view.payload = scaled_buffer.data();
+            view.payload_bytes = scaled_buffer.size();
             view.width = config_.output.width;
             view.height = config_.output.height;
             view.stride_bytes = config_.output.width * 4u;

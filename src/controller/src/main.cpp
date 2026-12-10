@@ -924,12 +924,20 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
                 g_state.selected_instance = g_state.instances[index];
                 load_fields(g_state.selected_instance);
                 update_status();
+                // A different instance means different source settings; the
+                // running preview is stale, so rebuild it from the new fields.
+                if (g_state.preview_active) {
+                    start_preview();
+                }
             }
             return 0;
         }
         if (id == IDC_SOURCE_TYPE && notification == CBN_SELCHANGE) {
             update_param_label_for_selection();
             populate_source_param_combo();
+            if (g_state.preview_active) {
+                start_preview();
+            }
             return 0;
         }
         if (id == IDC_NEW_INSTANCE) {
@@ -957,6 +965,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
             return 0;
         }
         if (id == IDC_SOURCE_PARAM && notification == CBN_SELCHANGE) {
+            if (g_state.preview_active) {
+                start_preview();
+            }
             // Monitor entries are decorated; reduce the edit text to the
             // bare leading index the capture config expects.
             const int type_index = static_cast<int>(SendMessageW(g_state.source_type, CB_GETCURSEL, 0, 0));
