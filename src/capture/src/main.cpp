@@ -103,10 +103,14 @@ bool write_bmp(const std::filesystem::path& path, const fyxcam::transport::Frame
 
 } // namespace
 
+// In-process activation test for the media source DLL (source_test.cpp).
+int run_source_test(const fyxcam::InstanceConfig& config, const fyxcam::AppPaths& paths, const std::wstring& instance_id);
+
 int wmain(int argc, wchar_t** argv) {
     std::wstring instance_id = L"default";
     bool smoke_test = false;
     bool register_camera = false;
+    bool test_source = false;
     bool monitor_override = false;
     std::uint32_t monitor_index = 0;
     bool window_override = false;
@@ -140,6 +144,10 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (argument == L"--camera") {
             register_camera = true;
+            continue;
+        }
+        if (argument == L"--test-source") {
+            test_source = true;
             continue;
         }
         std::wstring value;
@@ -229,6 +237,10 @@ int wmain(int argc, wchar_t** argv) {
         if (smoke_test) {
             std::wcout << L"FyxCam capture configuration is valid for instance '" << instance_id << L"'\n";
             return 0;
+        }
+
+        if (test_source) {
+            return run_source_test(config, paths, instance_id);
         }
 
         const fyxcam::transport::TransportIdentity identity = fyxcam::transport::make_transport_identity(paths, instance_id);

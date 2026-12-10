@@ -24,6 +24,8 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mferror.h>
+#include <ks.h>
+#include <ksmedia.h>
 #include <windows.h>
 #include <wrl.h>
 
@@ -38,6 +40,27 @@ using Microsoft::WRL::ClassicCom;
 #define RETURN_HR_IF_NULL(hr, ptr) do { if ((ptr) == nullptr) { return (hr); } } while (0)
 
 namespace {
+
+void dll_debug_log(const char* message) {
+    wchar_t temp_path[MAX_PATH]{};
+    const DWORD length = GetTempPathW(MAX_PATH, temp_path);
+    if (length == 0 || length >= MAX_PATH) {
+        return;
+    }
+    const std::wstring path = std::wstring(temp_path) + L"fyxcam-mfsource-debug.log";
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    LARGE_INTEGER pos{};
+    pos.QuadPart = 0;
+    SetFilePointerEx(file, pos, nullptr, FILE_END);
+    std::string narrow(message);
+    narrow += "\r\n";
+    DWORD written = 0;
+    WriteFile(file, narrow.data(), static_cast<DWORD>(narrow.size()), &written, nullptr);
+    CloseHandle(file);
+}
 
 HRESULT copy_string_attribute(IMFAttributes* attributes, REFGUID key, std::wstring& output) {
     UINT32 length = 0;
@@ -151,9 +174,25 @@ public:
         RETURN_IF_FAILED(type_handler->SetCurrentMediaType(media_type.Get()));
         media_type_ = media_type;
 
+        // Frame Server requires these on both the stream object and the
+        // stream descriptor, exposed through IMFMediaSourceEx.
+        RETURN_IF_FAILED(MFCreateAttributes(&stream_attributes_, 4));
+        RETURN_IF_FAILED(stream_attributes_->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, PINNAME_VIDEO_CAPTURE));
+        RETURN_IF_FAILED(stream_attributes_->SetUINT32(MF_DEVICESTREAM_STREAM_ID, 0));
+        RETURN_IF_FAILED(stream_attributes_->SetUINT32(MF_DEVICESTREAM_FRAMESERVER_SHARED, 1));
+        RETURN_IF_FAILED(stream_attributes_->SetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, MFFrameSourceTypes_Color));
+        RETURN_IF_FAILED(stream_descriptor_->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, PINNAME_VIDEO_CAPTURE));
+        RETURN_IF_FAILED(stream_descriptor_->SetUINT32(MF_DEVICESTREAM_STREAM_ID, 0));
+        RETURN_IF_FAILED(stream_descriptor_->SetUINT32(MF_DEVICESTREAM_FRAMESERVER_SHARED, 1));
+        RETURN_IF_FAILED(stream_descriptor_->SetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, MFFrameSourceTypes_Color));
+
         RETURN_IF_FAILED(MFCreateEventQueue(&event_queue_));
         parent_ = parent;
         return S_OK;
+    }
+
+    IMFAttributes* stream_attributes() const {
+        return stream_attributes_.Get();
     }
 
     HRESULT Shutdown() {
@@ -271,6 +310,7 @@ private:
     ComPtr<IMFStreamDescriptor> stream_descriptor_;
     ComPtr<IMFMediaType> media_type_;
     ComPtr<IMFMediaEventQueue> event_queue_;
+    ComPtr<IMFAttributes> stream_attributes_;
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     std::uint32_t fps_ = 30;
@@ -283,7 +323,7 @@ private:
 // FyxCamMediaSource: one-stream video source reading the FyxCam transport.
 // ---------------------------------------------------------------------------
 class FyxCamMediaSource final
-    : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFMediaSource> {
+    : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFMediaSourceEx, IMFMediaSource> {
 public:
     FyxCamMediaSource() = default;
     ~FyxCamMediaSource() override = default;
@@ -309,11 +349,29 @@ public:
         height_ = height;
         fps_ = fps == 0 ? 30 : fps;
 
+        // Source attribute store: the activation attributes are copied in and
+        // a sensor profile collection is attached. The Legacy profile is
+        // mandatory; without it Frame Server does not treat the source as a
+        // camera at all.
+        RETURN_IF_FAILED(MFCreateAttributes(&source_attributes_, 8));
+        RETURN_IF_FAILED(attributes->CopyAllItems(source_attributes_.Get()));
+        ComPtr<IMFSensorProfileCollection> profile_collection;
+        ComPtr<IMFSensorProfile> profile;
+        RETURN_IF_FAILED(MFCreateSensorProfileCollection(&profile_collection));
+        RETURN_IF_FAILED(MFCreateSensorProfile(KSCAMERAPROFILE_Legacy, 0, nullptr, &profile));
+        RETURN_IF_FAILED(profile->AddProfileFilter(0, L"((RES==;FRT<=120,1;SUT==))"));
+        RETURN_IF_FAILED(profile_collection->AddProfile(profile.Get()));
+        profile.Reset();
+        RETURN_IF_FAILED(MFCreateSensorProfile(KSCAMERAPROFILE_HighFrameRate, 0, nullptr, &profile));
+        RETURN_IF_FAILED(profile->AddProfileFilter(0, L"((RES==;FRT>=60,1;SUT==))"));
+        RETURN_IF_FAILED(profile_collection->AddProfile(profile.Get()));
+        RETURN_IF_FAILED(source_attributes_->SetUnknown(MF_DEVICEMFT_SENSORPROFILE_COLLECTION, profile_collection.Get()));
+
         RETURN_IF_FAILED(MFCreateEventQueue(&event_queue_));
 
         stream_ = Microsoft::WRL::Make<FyxCamMediaStream>();
         RETURN_HR_IF(E_OUTOFMEMORY, stream_ == nullptr);
-        RETURN_IF_FAILED(stream_->Initialize(this, width_, height_, fps_));
+        RETURN_IF_FAILED(stream_->Initialize(static_cast<IMFMediaSourceEx*>(this), width_, height_, fps_));
         stream_->SetFrameFillCallback([this](std::uint8_t* out, std::uint32_t bytes) { return fill_nv12_frame(out, bytes); });
         return S_OK;
     }
@@ -381,6 +439,28 @@ public:
         return event_queue_->QueueEventParamVar(type, extended_type, status, value);
     }
 
+    // IMFMediaSourceEx
+    IFACEMETHODIMP GetSourceAttributes(IMFAttributes** attributes) override {
+        std::lock_guard lock(mutex_);
+        RETURN_HR_IF_NULL(E_POINTER, attributes);
+        return source_attributes_.CopyTo(attributes);
+    }
+
+    IFACEMETHODIMP GetStreamAttributes(DWORD stream_id, IMFAttributes** attributes) override {
+        std::lock_guard lock(mutex_);
+        RETURN_HR_IF_NULL(E_POINTER, attributes);
+        RETURN_HR_IF(MF_E_INVALIDSTREAMNUMBER, stream_id != 0 || stream_ == nullptr);
+        IMFAttributes* store = stream_->stream_attributes();
+        store->AddRef();
+        *attributes = store;
+        return S_OK;
+    }
+
+    IFACEMETHODIMP SetD3DManager(IUnknown*) override {
+        // Software source: no D3D device manager needed, accept and ignore.
+        return S_OK;
+    }
+
     // IMFMediaSource
     IFACEMETHODIMP GetCharacteristics(DWORD* characteristics) override {
         RETURN_HR_IF_NULL(E_POINTER, characteristics);
@@ -410,14 +490,16 @@ public:
         // A live camera source ignores the requested start position.
         RETURN_IF_FAILED(stream_->SetRunning(true));
 
-        PROPVARIANT empty;
-        PropVariantInit(&empty);
+        PROPVARIANT start_time;
+        PropVariantInit(&start_time);
+        start_time.vt = VT_I8;
+        start_time.hVal.QuadPart = MFGetSystemTime();
         if (!new_stream_sent_) {
             new_stream_sent_ = true;
             RETURN_IF_FAILED(event_queue_->QueueEventParamUnk(MENewStream, GUID_NULL, S_OK, stream_.Get()));
         }
-        RETURN_IF_FAILED(event_queue_->QueueEventParamVar(MESourceStarted, GUID_NULL, S_OK, &empty));
-        RETURN_IF_FAILED(stream_->QueueEvent(MEStreamStarted, GUID_NULL, S_OK, &empty));
+        RETURN_IF_FAILED(stream_->QueueEvent(MEStreamStarted, GUID_NULL, S_OK, &start_time));
+        RETURN_IF_FAILED(event_queue_->QueueEventParamVar(MESourceStarted, GUID_NULL, S_OK, &start_time));
         return S_OK;
     }
 
@@ -473,6 +555,7 @@ private:
     std::uint32_t fps_ = 30;
     bool shutdown_ = false;
     bool new_stream_sent_ = false;
+    ComPtr<IMFAttributes> source_attributes_;
     std::unique_ptr<fyxcam::transport::IFrameTransportReader> transport_reader_;
     fyxcam::transport::FrameCopy frame_copy_;
 };
@@ -484,8 +567,12 @@ private:
 class FyxCamActivate final
     : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFActivate> {
 public:
-    HRESULT RuntimeClassInitialize() {
-        return MFCreateAttributes(&attributes_, 8);
+    FyxCamActivate() {
+        // WRL Make does not reliably invoke RuntimeClassInitialize for this
+        // class shape, so the attribute store is created eagerly here.
+        dll_debug_log("FyxCamActivate constructor");
+        MFCreateAttributes(&attributes_, 8);
+        dll_debug_log(attributes_ != nullptr ? "attributes created" : "attributes creation FAILED");
     }
 
     IFACEMETHODIMP ActivateObject(REFIID iid, void** object) override {
@@ -536,7 +623,13 @@ public:
     IFACEMETHODIMP SetUINT64(REFGUID key, UINT64 value) override { return attributes_->SetUINT64(key, value); }
     IFACEMETHODIMP SetDouble(REFGUID key, double value) override { return attributes_->SetDouble(key, value); }
     IFACEMETHODIMP SetGUID(REFGUID key, REFGUID value) override { return attributes_->SetGUID(key, value); }
-    IFACEMETHODIMP SetString(REFGUID key, LPCWSTR value) override { return attributes_->SetString(key, value); }
+    IFACEMETHODIMP SetString(REFGUID key, LPCWSTR value) override {
+        dll_debug_log(attributes_ != nullptr ? "SetString: attributes valid" : "SetString: attributes NULL");
+        if (attributes_ == nullptr) {
+            return E_UNEXPECTED;
+        }
+        return attributes_->SetString(key, value);
+    }
     IFACEMETHODIMP SetBlob(REFGUID key, const UINT8* buffer, UINT32 size) override { return attributes_->SetBlob(key, buffer, size); }
     IFACEMETHODIMP SetUnknown(REFGUID key, IUnknown* unknown) override { return attributes_->SetUnknown(key, unknown); }
     IFACEMETHODIMP LockStore() override { return attributes_->LockStore(); }
@@ -557,7 +650,9 @@ public:
         RETURN_HR_IF_NULL(E_POINTER, object);
         *object = nullptr;
         RETURN_HR_IF(CLASS_E_NOAGGREGATION, outer != nullptr);
+        dll_debug_log("factory CreateInstance");
         auto activate = Microsoft::WRL::Make<FyxCamActivate>();
+        dll_debug_log(activate == nullptr ? "Make returned null" : "Make ok");
         RETURN_HR_IF(E_OUTOFMEMORY, activate == nullptr);
         return activate.CopyTo(iid, object);
     }

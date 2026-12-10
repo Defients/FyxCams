@@ -76,6 +76,7 @@ set_target_properties(FyxCam.Controller PROPERTIES OUTPUT_NAME "FyxCam.Controlle
 
 add_executable(FyxCam.Capture
     src/capture/src/main.cpp
+    src/capture/src/source_test.cpp
 )
 fyxcam_configure_target(FyxCam.Capture)
 target_link_libraries(FyxCam.Capture PRIVATE fyxcam_common fyxcam_transport fyxcam_capture fyxcam_camera)
@@ -87,7 +88,7 @@ add_library(FyxCam.MFSource SHARED
 )
 fyxcam_configure_target(FyxCam.MFSource)
 target_include_directories(FyxCam.MFSource PRIVATE src/camera/include)
-target_link_libraries(FyxCam.MFSource PRIVATE fyxcam_common fyxcam_transport mfplat mfuuid)
+target_link_libraries(FyxCam.MFSource PRIVATE fyxcam_common fyxcam_transport mfplat mfuuid mfsensorgroup ksuser)
 set_target_properties(FyxCam.MFSource PROPERTIES OUTPUT_NAME "FyxCam.MFSource")
 
 add_executable(FyxCam.Install
