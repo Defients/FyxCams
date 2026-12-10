@@ -29,6 +29,31 @@ BOOL WINAPI console_ctrl_handler(DWORD control_type) {
     return FALSE;
 }
 
+// The controller process signals this named event to request a graceful
+// stop (capture teardown and camera removal). A dedicated watcher thread
+// waits on it; the main loop polls g_stop_requested every 100 ms.
+std::wstring make_stop_event_name(const std::wstring& instance_id) {
+    return L"Local\\FyxCam.Capture.Stop." + instance_id;
+}
+
+void start_stop_event_watcher(const std::wstring& instance_id) {
+    std::thread([instance_id] {
+        const std::wstring name = make_stop_event_name(instance_id);
+        HANDLE event = CreateEventW(nullptr, TRUE, FALSE, name.c_str());
+        if (event == nullptr) {
+            return;
+        }
+        while (!g_stop_requested.load()) {
+            const DWORD wait = WaitForSingleObject(event, 500);
+            if (wait == WAIT_OBJECT_0) {
+                g_stop_requested.store(true);
+                break;
+            }
+        }
+        CloseHandle(event);
+    }).detach();
+}
+
 void print_usage() {
     std::wcout << L"FyxCam Capture Producer\n"
                << L"Usage: FyxCam.Capture.exe [--instance <id>] [options]\n"
@@ -301,6 +326,7 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+        start_stop_event_watcher(instance_id);
         const auto start_time = std::chrono::steady_clock::now();
 
         if (!dump_dir.empty()) {

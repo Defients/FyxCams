@@ -1,27 +1,52 @@
 # FyxCam
 
-FyxCam is a lightweight multi-instance virtual camera application for Windows 10/11. It captures a monitor or window and exposes it as a standard camera device without the size and complexity of a full OBS installation.
+FyxCam is a lightweight multi-instance virtual camera application for Windows 10/11. It captures a monitor, a window, or a webcam and exposes it as a standard Windows camera device — without the size and complexity of a full OBS installation.
 
-Current status: **Phase 1 skeleton**. The architecture, configuration schema, project structure, logging, interfaces, and build system are in place. Capture and virtual-camera streaming are implemented in later phases.
+Current status: **v1.1.0 — working virtual camera on Windows 11.** Screen/window/webcam capture, the Media Foundation virtual camera backend, and the multi-instance tray UI are implemented and verified end-to-end: clients (browser, Teams, etc.) see FyxCam as a normal webcam.
 
-## Architecture summary
+## Components
 
-- `FyxCam.Controller.exe` owns one instance, its tray/window UI, camera registration, and capture-process lifecycle.
-- `FyxCam.Capture.exe` is the isolated capture producer.
-- `FyxCam.MFSource.dll` is the Windows 11 Media Foundation custom camera source.
-- `FyxCam.DShow.dll` is the planned Windows 10 DirectShow fallback.
-- Frames move through a versioned memory-mapped transport using a latest-frame seqlock.
+- `FyxCam.Controller.exe` — tray/window UI. Enumerates instances, edits per-instance config (source, resolution, fps, camera name), starts/stops capture, close-to-tray.
+- `FyxCam.Capture.exe` — capture producer. Runs a capture session, registers the virtual camera (`--camera`), and publishes frames. Usable standalone from the command line.
+- `FyxCam.MFSource.dll` — Windows 11 Media Foundation custom camera source. Loaded by Frame Server; reads frames from the transport and serves them at the configured cadence.
+- `FyxCam.Install.exe` — one-time elevated installer: copies `FyxCam.MFSource.dll` to `C:\Program Files\FyxCam` and registers its COM class machine-wide (`HKLM`).
+- `FyxCam.DShow.dll` — planned Windows 10 DirectShow fallback (not yet implemented).
+- Frames move through a versioned, file-backed memory-mapped transport using a latest-frame seqlock; readers never see torn frames.
 
 See [docs/architecture.md](docs/architecture.md) and [docs/config-schema.md](docs/config-schema.md).
 
 ## Requirements
 
-- Windows 10 version 1903+ or Windows 11 x64.
-- Visual Studio Build Tools with the MSVC x64 toolchain.
-- Windows SDK 10.0.22000+; SDK 10.0.26100 is known to be present in the current development environment.
-- CMake 3.24+ and Ninja. The build script can use the copies bundled with Visual Studio Build Tools.
+- Windows 11 for the virtual camera backend (`MFCreateVirtualCamera`). Windows 10 capture works, but the DirectShow camera fallback is not implemented yet.
+- x64.
+- To build: Visual Studio Build Tools (MSVC), Windows SDK 10.0.22000+, CMake 3.24+ and Ninja. The build script can use the copies bundled with Visual Studio Build Tools.
 
-Windows 11 Media Foundation virtual cameras require a one-time elevated installation/registration step because Frame Server loads the custom media source as a service. The runtime instances themselves are per-user and do not need to remain elevated.
+## Install
+
+The media source COM class must be registered machine-wide because Frame Server loads it as `LOCAL SERVICE`. From an elevated terminal, in the directory containing the built binaries:
+
+```powershell
+.\FyxCam.Install.exe --install
+```
+
+To remove: `.\FyxCam.Install.exe --uninstall` (also elevated). Day-to-day camera use afterwards is per-user and does not require elevation.
+
+## Use
+
+Run `FyxCam.Controller.exe`. Click **New instance**, pick a source type (Monitor / Window / Webcam) and parameter, set resolution/fps and the camera device name, then **Save** and **Start**. The camera appears in apps as `FyxCam <instance> (Windows Virtual Camera)`. Closing the window keeps FyxCam in the tray; **Exit** from the tray menu stops all captures.
+
+Each instance stores config and logs under `%LOCALAPPDATA%\FyxCam\instances\<id>\`; transports live under `%PROGRAMDATA%\FyxCam\transport`.
+
+The capture producer also works standalone:
+
+```powershell
+FyxCam.Capture.exe --instance demo --camera                 # use saved config
+FyxCam.Capture.exe --instance demo --camera --monitor 0     # override source
+FyxCam.Capture.exe --instance demo --camera --window "Zoom"
+FyxCam.Capture.exe --instance demo --camera --webcam "Logi"
+```
+
+Other flags: `--width/--height/--fps`, `--run-seconds`, `--dump-frames`, `--smoke-test`, `--help`.
 
 ## Build
 
@@ -41,21 +66,26 @@ ctest --test-dir build --output-on-failure
 
 Artifacts are under `build\`.
 
-## Phase 1 command-line smoke tests
+## Command-line smoke tests
 
 ```powershell
 .\build\FyxCam.Controller.exe --help
-.\build\FyxCam.Controller.exe --instance demo --validate-config
-.\build\FyxCam.Capture.exe --help
+.\build\FyxCam.Capture.exe --instance demo --smoke-test
 .\build\FyxCam.Install.exe --help
 ```
 
-`--validate-config` creates a default per-instance config if none exists, validates it, and exits. The controller does not start capture or register a camera in Phase 1.
+## Known limitations
+
+- Virtual camera requires Windows 11; the Windows 10 DirectShow fallback is not implemented yet.
+- RGB32/NV12 media types only; MJPG is not offered.
+- Aspect ratio is not preserved when the source differs from the output resolution (stretch).
+- Minimized windows and protected content cannot be captured; exclusive-fullscreen games are hit-or-miss.
+- The controller does not reattach to capture processes started outside it.
 
 ## Roadmap
 
-1. Architecture and skeleton (current)
-2. Windows.Graphics.Capture producer and shared-memory writer
-3. Media Foundation virtual camera and Windows 10 fallback
-4. Multi-instance tray/window UI
+1. ~~Architecture and skeleton~~
+2. ~~Windows.Graphics.Capture producer and shared-memory writer~~
+3. ~~Media Foundation virtual camera~~ / Windows 10 DirectShow fallback
+4. ~~Multi-instance tray/window UI~~
 5. Hardening, compatibility testing, and performance measurement

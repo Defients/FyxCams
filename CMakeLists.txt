@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(FyxCam VERSION 0.1.0 LANGUAGES CXX)
+project(FyxCam VERSION 1.1.0 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "FyxCam v1 is Windows-only")

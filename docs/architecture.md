@@ -357,3 +357,27 @@ Root causes found and fixed during debugging:
 
 Webcam capture source verified: MF device capture feeds the same transport,
 so webcam -> virtual camera rebroadcast works (also screen/window sources).
+
+## Phase 4 verification results (2026-12-10)
+
+Multi-instance verified: two concurrent capture processes (cam-a + cam-b) each
+registered independent virtual cameras that enumerate simultaneously as
+'FyxCam cam-a (Windows Virtual Camera)' and 'FyxCam cam-b (Windows Virtual
+Camera)'. Per-instance isolation (config/transport/logs/device name) works as
+designed in Phase 1.
+
+Controller UI implemented: Win32 tray + window application. Instance list
+scanning, per-instance source type (monitor/window/webcam) + parameter,
+resolution/fps, device rename, Save persistence to config.json, Start/Stop
+process control. Stop is graceful: controller signals the per-instance named
+event Local\FyxCam.Capture.Stop.<id>; the capture process tears down capture
+and removes the camera itself (~6 s worst case), with a terminate fallback.
+
+Known v1 UI scope cuts: no instance deletion, no reattach to capture processes
+started outside the current controller session, close button hides to tray
+(exit via tray menu stops owned captures).
+
+Note: Windows unconditionally appends "(Windows Virtual Camera)" to device
+names created through MFCreateVirtualCamera — this is deliberate platform
+behavior documented by Microsoft and cannot be suppressed on this API path.
+The suffix-free alternative is the documented DirectShow fallback backend.

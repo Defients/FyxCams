@@ -1,129 +1,677 @@
+// FyxCam Controller — minimal tray + window UI for multi-instance management.
+//
+// Responsibilities:
+//  - enumerate instances from %LOCALAPPDATA%\FyxCam\instances\<id>\config.json
+//  - edit per-instance source/resolution/fps/device-name and persist to JSON
+//  - start/stop capture processes (FyxCam.Capture.exe --instance <id> --camera)
+//  - stop is graceful: the capture process watches a named event and shuts
+//    down capture + removes the virtual camera itself
+//  - tray icon: close-to-tray, context menu with open/start/stop/exit
+//
+// Deliberate v1 scope cuts: no instance deletion UI, no reattach to capture
+// processes started by a previous controller run, classic Win32 controls
+// without a visual-styles manifest.
+
 #include "fyxcam/common/config.hpp"
 #include "fyxcam/common/instance.hpp"
 #include "fyxcam/common/logging.hpp"
 #include "fyxcam/common/paths.hpp"
 
+#include <algorithm>
 #include <filesystem>
-#include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
 #include <windows.h>
-
 #include <shellapi.h>
 
 namespace {
 
-void write_console(std::wstring_view text) {
-    static bool attach_attempted = false;
-    static HANDLE console_handle = nullptr;
+// ---------------------------------------------------------------------------
+// Control IDs and layout
+// ---------------------------------------------------------------------------
+constexpr int IDC_INSTANCE_LIST = 100;
+constexpr int IDC_NEW_INSTANCE = 101;
+constexpr int IDC_SOURCE_TYPE = 102;
+constexpr int IDC_SOURCE_PARAM_LABEL = 103;
+constexpr int IDC_SOURCE_PARAM = 104;
+constexpr int IDC_WIDTH = 105;
+constexpr int IDC_HEIGHT = 106;
+constexpr int IDC_FPS = 107;
+constexpr int IDC_DEVICE_NAME = 108;
+constexpr int IDC_SAVE = 109;
+constexpr int IDC_START_STOP = 110;
+constexpr int IDC_STATUS = 111;
 
-    if (!attach_attempted) {
-        attach_attempted = true;
-        console_handle = GetStdHandle(STD_OUTPUT_HANDLE);
-        if ((console_handle == nullptr || console_handle == INVALID_HANDLE_VALUE) && AttachConsole(ATTACH_PARENT_PROCESS)) {
-            console_handle = GetStdHandle(STD_OUTPUT_HANDLE);
-        }
-    }
+constexpr int IDM_TRAY_OPEN = 200;
+constexpr int IDM_TRAY_START = 201;
+constexpr int IDM_TRAY_STOP = 202;
+constexpr int IDM_TRAY_EXIT = 203;
 
-    if (console_handle != nullptr && console_handle != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        if (GetFileType(console_handle) == FILE_TYPE_CHAR) {
-            WriteConsoleW(console_handle, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
-            WriteConsoleW(console_handle, L"\n", 1, &written, nullptr);
-            return;
-        }
+constexpr UINT WM_TRAYICON = WM_APP + 1;
+constexpr UINT_PTR POLL_TIMER_ID = 1;
+constexpr UINT POLL_TIMER_MS = 1000;
 
-        const int byte_count = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
-        if (byte_count > 0) {
-            std::string utf8(static_cast<std::size_t>(byte_count), '\0');
-            WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), utf8.data(), byte_count, nullptr, nullptr);
-            utf8.push_back('\n');
-            WriteFile(console_handle, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-        }
-    }
+constexpr int WINDOW_WIDTH = 470;
+constexpr int WINDOW_HEIGHT = 300;
+constexpr wchar_t kWindowClassName[] = L"FyxCamControllerWindow";
+constexpr wchar_t kWindowTitle[] = L"FyxCam";
+
+// ---------------------------------------------------------------------------
+// Per-instance process tracking
+// ---------------------------------------------------------------------------
+struct TrackedProcess {
+    HANDLE process_handle = nullptr;
+    DWORD process_id = 0;
+    bool exited = false;
+    DWORD exit_code = 0;
+};
+
+struct ControllerState {
+    HWND hwnd = nullptr;
+    HWND instance_list = nullptr;
+    HWND source_type = nullptr;
+    HWND source_param_label = nullptr;
+    HWND source_param = nullptr;
+    HWND width_edit = nullptr;
+    HWND height_edit = nullptr;
+    HWND fps_edit = nullptr;
+    HWND device_name_edit = nullptr;
+    HWND save_button = nullptr;
+    HWND start_stop_button = nullptr;
+    HWND status_text = nullptr;
+    HFONT font = nullptr;
+    NOTIFYICONDATAW tray = {};
+    bool tray_added = false;
+    std::vector<std::wstring> instances;
+    std::wstring selected_instance;
+    std::map<std::wstring, TrackedProcess> processes;
+    bool exiting = false;
+};
+
+ControllerState g_state;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+std::filesystem::path instances_root() {
+    return fyxcam::resolve_app_paths(L"default").instance_root.parent_path();
 }
 
-void print_usage() {
-    write_console(L"FyxCam Controller (Phase 1 skeleton)");
-    write_console(L"Usage: FyxCam.Controller.exe [--instance <id>] [--validate-config] [--help]");
-    write_console(L"  --instance <id>      Select an isolated FyxCam instance (default: default)");
-    write_console(L"  --validate-config    Create if needed, validate config.json, then exit");
-    write_console(L"  --help               Show this help");
+std::vector<std::wstring> scan_instances() {
+    std::vector<std::wstring> result;
+    const std::filesystem::path root = instances_root();
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec)) {
+        return result;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (!entry.is_directory()) {
+            continue;
+        }
+        if (std::filesystem::exists(entry.path() / L"config.json")) {
+            result.push_back(entry.path().filename().wstring());
+        }
+    }
+    std::sort(result.begin(), result.end());
+    return result;
 }
 
-int run_controller(int argc, wchar_t** argv) {
-    std::wstring instance_id = L"default";
-    bool validate_only = false;
+std::wstring stop_event_name(const std::wstring& instance_id) {
+    return L"Local\\FyxCam.Capture.Stop." + instance_id;
+}
 
-    for (int i = 1; i < argc; ++i) {
-        const std::wstring argument = argv[i];
-        if (argument == L"--help" || argument == L"-h" || argument == L"/?") {
-            print_usage();
-            return 0;
-        }
-        if (argument == L"--validate-config") {
-            validate_only = true;
-            continue;
-        }
-        if (argument == L"--instance") {
-            if (i + 1 >= argc) {
-                write_console(L"FyxCam error: --instance requires a value");
-                return 2;
-            }
-            instance_id = argv[++i];
-            continue;
-        }
-        write_console(L"FyxCam error: unknown argument: " + argument);
-        return 2;
+std::filesystem::path capture_exe_path() {
+    wchar_t module_path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module_path, MAX_PATH);
+    return std::filesystem::path(module_path).parent_path() / L"FyxCam.Capture.exe";
+}
+
+void set_control_font(HWND control) {
+    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(g_state.font), TRUE);
+}
+
+std::wstring get_window_text_string(HWND control) {
+    const int length = GetWindowTextLengthW(control);
+    std::wstring text(length + 1, L'\0');
+    GetWindowTextW(control, text.data(), length + 1);
+    text.resize(length);
+    return text;
+}
+
+void set_edit_number(HWND control, std::uint32_t value) {
+    SetWindowTextW(control, std::to_wstring(value).c_str());
+}
+
+std::uint32_t get_edit_number(HWND control, std::uint32_t fallback) {
+    const std::wstring text = get_window_text_string(control);
+    if (text.empty()) {
+        return fallback;
+    }
+    const unsigned long parsed = std::wcstoul(text.c_str(), nullptr, 10);
+    return parsed == 0 ? fallback : static_cast<std::uint32_t>(parsed);
+}
+
+// ---------------------------------------------------------------------------
+// Config <-> UI fields
+// ---------------------------------------------------------------------------
+void load_fields(const std::wstring& instance_id) {
+    const fyxcam::AppPaths paths = fyxcam::resolve_app_paths(instance_id);
+    fyxcam::InstanceConfig config;
+    try {
+        config = fyxcam::load_config_file(paths.config_file);
+    } catch (...) {
+        config = fyxcam::InstanceConfig::make_default(instance_id);
+    }
+
+    int type_index = 0;
+    std::wstring param;
+    std::wstring param_label;
+    switch (config.source.type) {
+    case fyxcam::CaptureSourceType::monitor:
+        type_index = 0;
+        param = std::to_wstring(config.source.monitor.index);
+        param_label = L"Monitor index:";
+        break;
+    case fyxcam::CaptureSourceType::window:
+        type_index = 1;
+        param = config.source.window.title_hint;
+        param_label = L"Window title contains:";
+        break;
+    case fyxcam::CaptureSourceType::webcam:
+        type_index = 2;
+        param = config.source.webcam.device_name_filter;
+        param_label = L"Webcam name filter:";
+        break;
+    }
+
+    SendMessageW(g_state.source_type, CB_SETCURSEL, type_index, 0);
+    SetWindowTextW(g_state.source_param_label, param_label.c_str());
+    SetWindowTextW(g_state.source_param, param.c_str());
+    set_edit_number(g_state.width_edit, config.output.width);
+    set_edit_number(g_state.height_edit, config.output.height);
+    set_edit_number(g_state.fps_edit, config.output.fps);
+    SetWindowTextW(g_state.device_name_edit, config.device_name.c_str());
+}
+
+void save_fields(const std::wstring& instance_id) {
+    const fyxcam::AppPaths paths = fyxcam::resolve_app_paths(instance_id);
+    fyxcam::ensure_instance_directories(paths);
+
+    fyxcam::InstanceConfig config;
+    try {
+        config = fyxcam::load_config_file(paths.config_file);
+    } catch (...) {
+        config = fyxcam::InstanceConfig::make_default(instance_id);
+    }
+    config.instance_id = instance_id;
+
+    const int type_index = static_cast<int>(SendMessageW(g_state.source_type, CB_GETCURSEL, 0, 0));
+    const std::wstring param = get_window_text_string(g_state.source_param);
+    switch (type_index) {
+    case 0:
+        config.source.type = fyxcam::CaptureSourceType::monitor;
+        config.source.monitor.index = static_cast<std::uint32_t>(std::wcstoul(param.c_str(), nullptr, 10));
+        break;
+    case 1:
+        config.source.type = fyxcam::CaptureSourceType::window;
+        config.source.window.title_hint = param;
+        config.source.window.hwnd = 0;
+        break;
+    case 2:
+        config.source.type = fyxcam::CaptureSourceType::webcam;
+        config.source.webcam.device_name_filter = param;
+        break;
+    }
+
+    config.output.width = get_edit_number(g_state.width_edit, 1280);
+    config.output.height = get_edit_number(g_state.height_edit, 720);
+    config.output.fps = get_edit_number(g_state.fps_edit, 30);
+    config.device_name = get_window_text_string(g_state.device_name_edit);
+    if (config.device_name.empty()) {
+        config.device_name = L"FyxCam " + instance_id;
     }
 
     try {
-        instance_id = fyxcam::normalize_instance_id(instance_id);
-        const fyxcam::AppPaths paths = fyxcam::resolve_app_paths(instance_id);
+        config.validate();
+        fyxcam::save_config_file(paths.config_file, config);
+    } catch (const std::exception& error) {
+        MessageBoxA(g_state.hwnd, error.what(), "FyxCam configuration error", MB_ICONWARNING | MB_OK);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture process management
+// ---------------------------------------------------------------------------
+bool is_instance_running(const std::wstring& instance_id) {
+    const auto it = g_state.processes.find(instance_id);
+    return it != g_state.processes.end() && !it->second.exited;
+}
+
+void poll_processes() {
+    for (auto& [id, tracked] : g_state.processes) {
+        if (tracked.exited || tracked.process_handle == nullptr) {
+            continue;
+        }
+        if (WaitForSingleObject(tracked.process_handle, 0) == WAIT_OBJECT_0) {
+            GetExitCodeProcess(tracked.process_handle, &tracked.exit_code);
+            CloseHandle(tracked.process_handle);
+            tracked.process_handle = nullptr;
+            tracked.exited = true;
+        }
+    }
+}
+
+void start_capture(const std::wstring& instance_id) {
+    if (is_instance_running(instance_id)) {
+        return;
+    }
+    save_fields(instance_id);
+
+    const std::filesystem::path exe = capture_exe_path();
+    if (!std::filesystem::exists(exe)) {
+        MessageBoxW(g_state.hwnd, L"FyxCam.Capture.exe not found next to the controller.", L"FyxCam", MB_ICONERROR | MB_OK);
+        return;
+    }
+
+    std::wstring command_line = L"\"" + exe.wstring() + L"\" --instance " + instance_id + L" --camera";
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process_info{};
+    std::vector<wchar_t> mutable_command(command_line.begin(), command_line.end());
+    mutable_command.push_back(L'\0');
+
+    if (!CreateProcessW(nullptr, mutable_command.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process_info)) {
+        MessageBoxW(g_state.hwnd, L"Could not launch the capture process.", L"FyxCam", MB_ICONERROR | MB_OK);
+        return;
+    }
+    CloseHandle(process_info.hThread);
+
+    TrackedProcess tracked;
+    tracked.process_handle = process_info.hProcess;
+    tracked.process_id = process_info.dwProcessId;
+    g_state.processes[instance_id] = tracked;
+}
+
+void stop_capture(const std::wstring& instance_id) {
+    auto it = g_state.processes.find(instance_id);
+    if (it == g_state.processes.end() || it->second.exited) {
+        return;
+    }
+
+    // Signal the graceful-stop event. CreateEvent opens the existing event if
+    // the capture process already created it, or creates it otherwise; either
+    // way the watcher in the capture process observes the signal.
+    HANDLE stop_event = CreateEventW(nullptr, TRUE, FALSE, stop_event_name(instance_id).c_str());
+    if (stop_event != nullptr) {
+        SetEvent(stop_event);
+    }
+
+    if (WaitForSingleObject(it->second.process_handle, 6000) == WAIT_TIMEOUT) {
+        TerminateProcess(it->second.process_handle, 1);
+        WaitForSingleObject(it->second.process_handle, 2000);
+    }
+
+    // Reset before closing so a future capture starting before all handles
+    // close does not observe a stale signaled event.
+    if (stop_event != nullptr) {
+        ResetEvent(stop_event);
+        CloseHandle(stop_event);
+    }
+    poll_processes();
+}
+
+void stop_all_captures() {
+    for (const auto& [id, tracked] : g_state.processes) {
+        if (!tracked.exited) {
+            stop_capture(id);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI updates
+// ---------------------------------------------------------------------------
+void update_status() {
+    if (g_state.selected_instance.empty()) {
+        SetWindowTextW(g_state.status_text, L"Select or create an instance");
+        EnableWindow(g_state.start_stop_button, FALSE);
+        EnableWindow(g_state.save_button, FALSE);
+        return;
+    }
+    EnableWindow(g_state.save_button, TRUE);
+    EnableWindow(g_state.start_stop_button, TRUE);
+
+    const auto it = g_state.processes.find(g_state.selected_instance);
+    if (it != g_state.processes.end() && !it->second.exited) {
+        SetWindowTextW(g_state.status_text, (L"running (pid " + std::to_wstring(it->second.process_id) + L")").c_str());
+        SetWindowTextW(g_state.start_stop_button, L"Stop");
+    } else {
+        std::wstring text = L"stopped";
+        if (it != g_state.processes.end() && it->second.exited) {
+            text = L"exited (code " + std::to_wstring(it->second.exit_code) + L")";
+        }
+        SetWindowTextW(g_state.status_text, text.c_str());
+        SetWindowTextW(g_state.start_stop_button, L"Start");
+    }
+}
+
+void refresh_instance_list(const std::wstring& select_after) {
+    g_state.instances = scan_instances();
+    SendMessageW(g_state.instance_list, LB_RESETCONTENT, 0, 0);
+    int select_index = -1;
+    for (size_t i = 0; i < g_state.instances.size(); ++i) {
+        SendMessageW(g_state.instance_list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(g_state.instances[i].c_str()));
+        if (g_state.instances[i] == select_after) {
+            select_index = static_cast<int>(i);
+        }
+    }
+    if (select_index < 0 && !g_state.instances.empty()) {
+        select_index = 0;
+    }
+    if (select_index >= 0) {
+        SendMessageW(g_state.instance_list, LB_SETCURSEL, select_index, 0);
+        g_state.selected_instance = g_state.instances[select_index];
+        load_fields(g_state.selected_instance);
+    } else {
+        g_state.selected_instance.clear();
+    }
+    update_status();
+}
+
+void create_new_instance() {
+    const std::vector<std::wstring> existing = scan_instances();
+    std::wstring candidate;
+    for (int n = 1; n < 100; ++n) {
+        candidate = L"cam" + std::to_wstring(n);
+        if (std::find(existing.begin(), existing.end(), candidate) == existing.end()) {
+            break;
+        }
+    }
+
+    fyxcam::InstanceConfig config = fyxcam::InstanceConfig::make_default(candidate);
+    // Instance ids stay filesystem-friendly (cam-N); the user-facing device
+    // name follows the prettier "FyxCam #N" scheme.
+    config.device_name = L"FyxCam #" + candidate.substr(3);
+    const fyxcam::AppPaths paths = fyxcam::resolve_app_paths(candidate);
+    try {
         fyxcam::ensure_instance_directories(paths);
+        fyxcam::save_config_file(paths.config_file, config);
+    } catch (const std::exception& error) {
+        MessageBoxA(g_state.hwnd, error.what(), "FyxCam could not create instance", MB_ICONERROR | MB_OK);
+        return;
+    }
+    refresh_instance_list(candidate);
+}
 
-        if (!std::filesystem::exists(paths.config_file)) {
-            const fyxcam::InstanceConfig defaults = fyxcam::InstanceConfig::make_default(instance_id);
-            fyxcam::save_config_file(paths.config_file, defaults);
+void update_param_label_for_selection() {
+    const int type_index = static_cast<int>(SendMessageW(g_state.source_type, CB_GETCURSEL, 0, 0));
+    const wchar_t* label = L"Monitor index:";
+    if (type_index == 1) {
+        label = L"Window title contains:";
+    } else if (type_index == 2) {
+        label = L"Webcam name filter:";
+    }
+    SetWindowTextW(g_state.source_param_label, label);
+}
+
+// ---------------------------------------------------------------------------
+// Tray
+// ---------------------------------------------------------------------------
+void tray_add() {
+    g_state.tray.cbSize = sizeof(g_state.tray);
+    g_state.tray.hWnd = g_state.hwnd;
+    g_state.tray.uID = 1;
+    g_state.tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_state.tray.uCallbackMessage = WM_TRAYICON;
+    g_state.tray.hIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+    wcscpy_s(g_state.tray.szTip, L"FyxCam");
+    g_state.tray_added = Shell_NotifyIconW(NIM_ADD, &g_state.tray) != FALSE;
+}
+
+void tray_remove() {
+    if (g_state.tray_added) {
+        Shell_NotifyIconW(NIM_DELETE, &g_state.tray);
+        g_state.tray_added = false;
+    }
+}
+
+void show_tray_menu() {
+    HMENU menu = CreatePopupMenu();
+    if (menu == nullptr) {
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN, L"Open FyxCam");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_START, L"Start");
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_STOP, L"Stop");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"Exit");
+
+    if (!g_state.selected_instance.empty()) {
+        const bool running = is_instance_running(g_state.selected_instance);
+        EnableMenuItem(menu, IDM_TRAY_START, running ? MF_GRAYED : MF_ENABLED);
+        EnableMenuItem(menu, IDM_TRAY_STOP, running ? MF_ENABLED : MF_GRAYED);
+    }
+
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    SetForegroundWindow(g_state.hwnd);
+    TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, cursor.x, cursor.y, 0, g_state.hwnd, nullptr);
+    DestroyMenu(menu);
+}
+
+void show_main_window() {
+    ShowWindow(g_state.hwnd, SW_SHOW);
+    SetForegroundWindow(g_state.hwnd);
+}
+
+// ---------------------------------------------------------------------------
+// Window procedure
+// ---------------------------------------------------------------------------
+HWND create_control(const wchar_t* class_name, const wchar_t* text, DWORD style,
+                    int x, int y, int width, int height, int id, HWND parent) {
+    DWORD full_style = WS_CHILD | WS_VISIBLE | style;
+    DWORD ex_style = 0;
+    if (wcscmp(class_name, L"EDIT") == 0) {
+        full_style |= WS_BORDER;
+    }
+    HWND control = CreateWindowExW(ex_style, class_name, text, full_style,
+                                   x, y, width, height, parent,
+                                   reinterpret_cast<HMENU>(static_cast<intptr_t>(id)), nullptr, nullptr);
+    set_control_font(control);
+    return control;
+}
+
+HWND create_label(const wchar_t* text, int x, int y, int width, HWND parent) {
+    return create_control(L"STATIC", text, SS_LEFT, x, y, width, 18, 0, parent);
+}
+
+void build_controls(HWND hwnd) {
+    g_state.font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+    create_label(L"Instances", 10, 8, 120, hwnd);
+    g_state.instance_list = create_control(L"LISTBOX", L"", WS_VSCROLL | LBS_NOTIFY | WS_BORDER,
+                                           10, 26, 130, 196, IDC_INSTANCE_LIST, hwnd);
+    create_control(L"BUTTON", L"New instance", BS_PUSHBUTTON,
+                   10, 228, 130, 24, IDC_NEW_INSTANCE, hwnd);
+
+    const int px = 155;   // right panel x
+    const int pw = 295;   // right panel width
+    create_label(L"Source type", px, 8, pw, hwnd);
+    g_state.source_type = create_control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
+                                         px, 26, pw, 200, IDC_SOURCE_TYPE, hwnd);
+    SendMessageW(g_state.source_type, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Monitor (screen)"));
+    SendMessageW(g_state.source_type, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Window"));
+    SendMessageW(g_state.source_type, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Webcam"));
+
+    g_state.source_param_label = create_label(L"Monitor index:", px, 56, pw, hwnd);
+    g_state.source_param = create_control(L"EDIT", L"0", ES_AUTOHSCROLL,
+                                          px, 74, pw, 22, IDC_SOURCE_PARAM, hwnd);
+
+    create_label(L"Width", px, 104, 60, hwnd);
+    g_state.width_edit = create_control(L"EDIT", L"1280", ES_AUTOHSCROLL,
+                                        px, 122, 80, 22, IDC_WIDTH, hwnd);
+    create_label(L"Height", px + 95, 104, 60, hwnd);
+    g_state.height_edit = create_control(L"EDIT", L"720", ES_AUTOHSCROLL,
+                                         px + 95, 122, 80, 22, IDC_HEIGHT, hwnd);
+    create_label(L"FPS", px + 190, 104, 40, hwnd);
+    g_state.fps_edit = create_control(L"EDIT", L"30", ES_AUTOHSCROLL,
+                                      px + 190, 122, 60, 22, IDC_FPS, hwnd);
+
+    create_label(L"Camera device name", px, 152, pw, hwnd);
+    g_state.device_name_edit = create_control(L"EDIT", L"", ES_AUTOHSCROLL,
+                                              px, 170, pw, 22, IDC_DEVICE_NAME, hwnd);
+
+    g_state.save_button = create_control(L"BUTTON", L"Save", BS_PUSHBUTTON,
+                                         px, 204, 90, 26, IDC_SAVE, hwnd);
+    g_state.start_stop_button = create_control(L"BUTTON", L"Start", BS_PUSHBUTTON,
+                                               px + 100, 204, 90, 26, IDC_START_STOP, hwnd);
+
+    create_label(L"Status", px, 240, 40, hwnd);
+    g_state.status_text = create_label(L"", px + 45, 240, pw - 45, hwnd);
+}
+
+LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    switch (message) {
+    case WM_CREATE:
+        build_controls(hwnd);
+        refresh_instance_list(L"");
+        SetTimer(hwnd, POLL_TIMER_ID, POLL_TIMER_MS, nullptr);
+        return 0;
+
+    case WM_TIMER:
+        if (wparam == POLL_TIMER_ID) {
+            poll_processes();
+            update_status();
         }
+        return 0;
 
-        const fyxcam::InstanceConfig config = fyxcam::load_config_file(paths.config_file);
-        if (config.instance_id != instance_id) {
-            write_console(L"FyxCam error: config instanceId does not match --instance");
-            return 2;
-        }
+    case WM_COMMAND: {
+        const int id = LOWORD(wparam);
+        const int notification = HIWORD(wparam);
 
-        const std::filesystem::path log_file = paths.log_dir / L"FyxCam.Controller.log";
-        fyxcam::initialize_process_logging(log_file, L"FyxCam.Controller", config.logging.level);
-        fyxcam::process_logger().info(L"FyxCam controller skeleton started for instance '" + instance_id + L"'");
-
-        if (validate_only) {
-            write_console(L"FyxCam config is valid: " + paths.config_file.wstring());
-            fyxcam::process_logger().info(L"Configuration validation succeeded");
+        if (id == IDC_INSTANCE_LIST && notification == LBN_SELCHANGE) {
+            const int index = static_cast<int>(SendMessageW(g_state.instance_list, LB_GETCURSEL, 0, 0));
+            if (index >= 0 && index < static_cast<int>(g_state.instances.size())) {
+                g_state.selected_instance = g_state.instances[index];
+                load_fields(g_state.selected_instance);
+                update_status();
+            }
             return 0;
         }
-
-        write_console(L"FyxCam controller skeleton is valid. Capture, camera registration, and UI arrive in later phases.");
-        fyxcam::process_logger().info(L"Controller exiting because runtime orchestration is not implemented in Phase 1");
+        if (id == IDC_SOURCE_TYPE && notification == CBN_SELCHANGE) {
+            update_param_label_for_selection();
+            return 0;
+        }
+        if (id == IDC_NEW_INSTANCE) {
+            create_new_instance();
+            return 0;
+        }
+        if (id == IDC_SAVE) {
+            if (!g_state.selected_instance.empty()) {
+                save_fields(g_state.selected_instance);
+            }
+            return 0;
+        }
+        if (id == IDC_START_STOP) {
+            if (!g_state.selected_instance.empty()) {
+                if (is_instance_running(g_state.selected_instance)) {
+                    stop_capture(g_state.selected_instance);
+                } else {
+                    start_capture(g_state.selected_instance);
+                }
+                update_status();
+            }
+            return 0;
+        }
+        // Tray menu commands arrive with notification == 0.
+        if (id == IDM_TRAY_OPEN) {
+            show_main_window();
+            return 0;
+        }
+        if (id == IDM_TRAY_START) {
+            if (!g_state.selected_instance.empty() && !is_instance_running(g_state.selected_instance)) {
+                start_capture(g_state.selected_instance);
+                update_status();
+            }
+            return 0;
+        }
+        if (id == IDM_TRAY_STOP) {
+            if (!g_state.selected_instance.empty() && is_instance_running(g_state.selected_instance)) {
+                stop_capture(g_state.selected_instance);
+                update_status();
+            }
+            return 0;
+        }
+        if (id == IDM_TRAY_EXIT) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
         return 0;
-    } catch (const std::exception& error) {
-        std::string message = "FyxCam error: ";
-        message += error.what();
-        write_console(std::wstring(message.begin(), message.end()));
-        return 2;
     }
+
+    case WM_TRAYICON:
+        if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
+            show_tray_menu();
+        } else if (lparam == WM_LBUTTONDBLCLK) {
+            show_main_window();
+        }
+        return 0;
+
+    case WM_CLOSE:
+        // Close-to-tray: hide rather than exit. Exit happens via tray menu.
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+
+    case WM_DESTROY:
+        g_state.exiting = true;
+        stop_all_captures();
+        tray_remove();
+        KillTimer(hwnd, POLL_TIMER_ID);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv == nullptr) {
-        return 2;
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    WNDCLASSEXW window_class{};
+    window_class.cbSize = sizeof(window_class);
+    window_class.lpfnWndProc = window_proc;
+    window_class.hInstance = instance;
+    window_class.lpszClassName = kWindowClassName;
+    window_class.hIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    window_class.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    if (!RegisterClassExW(&window_class)) {
+        return 1;
     }
-    const int result = run_controller(argc, argv);
-    LocalFree(argv);
-    return result;
+
+    g_state.hwnd = CreateWindowExW(
+        0, kWindowClassName, kWindowTitle,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, WINDOW_WIDTH, WINDOW_HEIGHT,
+        nullptr, nullptr, instance, nullptr);
+    if (g_state.hwnd == nullptr) {
+        return 1;
+    }
+
+    tray_add();
+    ShowWindow(g_state.hwnd, show_command);
+    UpdateWindow(g_state.hwnd);
+
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return static_cast<int>(message.wParam);
 }
