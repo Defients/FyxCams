@@ -2,8 +2,14 @@
 //
 // The Frame Server service loads virtual camera media sources, so the COM
 // registration must be machine-wide (HKLM) and the DLL must live somewhere
-// Local Service can read. Both steps require elevation; run this once as
-// administrator after building or deploying FyxCam.
+// the service account can read. Both steps require elevation.
+//
+// Two install modes:
+//   --install   copy the DLL into Program Files and register it there
+//               (default; safest for normal use)
+//   --in-place  register the DLL where it already sits, no copying
+//               (portable mode; the folder must stay put and remain
+//               service-readable — avoid cloud-synced locations)
 
 #include "fyxcam/common/logging.hpp"
 
@@ -16,6 +22,8 @@ namespace {
 
 const wchar_t* kInstallDir = L"C:\\Program Files\\FyxCam";
 const wchar_t* kDllName = L"FyxCam.MFSource.dll";
+const wchar_t* kClsidKeyPath = L"SOFTWARE\\Classes\\CLSID\\{5F1A8C42-9D3E-4B7A-A2E1-6C8D4F5B9A30}";
+const wchar_t* kInprocKeyPath = L"SOFTWARE\\Classes\\CLSID\\{5F1A8C42-9D3E-4B7A-A2E1-6C8D4F5B9A30}\\InProcServer32";
 
 bool is_elevated() {
     HANDLE token = nullptr;
@@ -32,6 +40,25 @@ bool is_elevated() {
 int fail(const wchar_t* message, DWORD error) {
     std::wcerr << L"FyxCam install error: " << message << L" (0x" << std::hex << error << std::dec << L")\n";
     return 3;
+}
+
+int call_dll_export(const std::wstring& path, const char* export_name, const wchar_t* missing_message) {
+    HMODULE dll = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (dll == nullptr) {
+        return fail(L"unable to load the media source DLL", GetLastError());
+    }
+    using RegisterFn = HRESULT(__stdcall*)();
+    const auto fn = reinterpret_cast<RegisterFn>(GetProcAddress(dll, export_name));
+    if (fn == nullptr) {
+        FreeLibrary(dll);
+        return fail(missing_message, GetLastError());
+    }
+    const HRESULT hr = fn();
+    FreeLibrary(dll);
+    if (FAILED(hr)) {
+        return fail(missing_message, static_cast<DWORD>(hr));
+    }
+    return 0;
 }
 
 int do_install(const std::wstring& source_dll) {
@@ -54,23 +81,35 @@ int do_install(const std::wstring& source_dll) {
         return fail(L"unable to copy FyxCam.MFSource.dll into place", GetLastError());
     }
 
-    HMODULE dll = LoadLibraryExW(target.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (dll == nullptr) {
-        return fail(L"unable to load the installed media source", GetLastError());
-    }
-    using RegisterFn = HRESULT(__stdcall*)();
-    const auto register_fn = reinterpret_cast<RegisterFn>(GetProcAddress(dll, "DllRegisterServer"));
-    if (register_fn == nullptr) {
-        FreeLibrary(dll);
-        return fail(L"DllRegisterServer export is missing", GetLastError());
-    }
-    const HRESULT hr = register_fn();
-    FreeLibrary(dll);
-    if (FAILED(hr)) {
-        return fail(L"DllRegisterServer failed", static_cast<DWORD>(hr));
+    const int rc = call_dll_export(target, "DllRegisterServer", L"DllRegisterServer failed");
+    if (rc != 0) {
+        return rc;
     }
 
     std::wcout << L"FyxCam media source installed: " << target << L"\n";
+    return 0;
+}
+
+int do_install_in_place(const std::wstring& source_dll) {
+    if (!is_elevated()) {
+        std::wcerr << L"FyxCam install error: registration requires elevation.\n";
+        return 4;
+    }
+    if (GetFileAttributesW(source_dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return fail(L"media source DLL not found", GetLastError());
+    }
+
+    // DllRegisterServer inside the DLL resolves its own module path, so the
+    // HKLM registration automatically points at this location.
+    const int rc = call_dll_export(source_dll, "DllRegisterServer", L"DllRegisterServer failed");
+    if (rc != 0) {
+        return rc;
+    }
+
+    std::wcout << L"FyxCam media source registered in place: " << source_dll << L"\n"
+               << L"NOTE: do not move or delete this folder without running --uninstall first,\n"
+               << L"and keep it out of cloud-synced directories (OneDrive/Dropbox) so the\n"
+               << L"Frame Server service can always read the DLL.\n";
     return 0;
 }
 
@@ -81,14 +120,14 @@ int do_uninstall() {
     }
     const std::wstring target = std::wstring(kInstallDir) + L"\\" + kDllName;
 
-    HMODULE dll = LoadLibraryExW(target.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (dll != nullptr) {
-        using RegisterFn = HRESULT(__stdcall*)();
-        if (const auto unregister_fn = reinterpret_cast<RegisterFn>(GetProcAddress(dll, "DllUnregisterServer"))) {
-            unregister_fn();
-        }
-        FreeLibrary(dll);
+    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        call_dll_export(target, "DllUnregisterServer", L"DllUnregisterServer failed");
     }
+
+    // Belt and braces: the keys are fixed, so remove them directly as well.
+    // This also cleans up in-place registrations whose folder has moved.
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, kInprocKeyPath);
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, kClsidKeyPath);
 
     system("net stop FrameServer >nul 2>nul");
     if (!DeleteFileW(target.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
@@ -101,8 +140,20 @@ int do_uninstall() {
 void print_usage() {
     std::wcout << L"FyxCam Installer\n"
                << L"  --install [dll-path]  Copy FyxCam.MFSource.dll to Program Files and register it (elevated)\n"
+               << L"  --in-place [dll-path] Register the DLL where it sits; no copying (elevated, portable mode)\n"
                << L"  --uninstall           Remove the registration and installed DLL (elevated)\n"
                << L"  --help                Show this help\n";
+}
+
+std::wstring default_dll_path() {
+    wchar_t module_path[MAX_PATH * 2]{};
+    const DWORD length = GetModuleFileNameW(nullptr, module_path, static_cast<DWORD>(std::size(module_path)));
+    if (length == 0 || length >= std::size(module_path)) {
+        return L"";
+    }
+    std::wstring path(module_path, length);
+    const std::size_t separator = path.find_last_of(L"\\/");
+    return separator == std::wstring::npos ? std::wstring(kDllName) : path.substr(0, separator + 1) + kDllName;
 }
 
 } // namespace
@@ -117,9 +168,9 @@ int wmain(int argc, wchar_t** argv) {
             print_usage();
             return 0;
         }
-        if (argument == L"--install" || argument == L"--uninstall") {
+        if (argument == L"--install" || argument == L"--uninstall" || argument == L"--in-place") {
             command = argument;
-            if (argument == L"--install" && i + 1 < argc && argv[i + 1][0] != L'-') {
+            if (argument != L"--uninstall" && i + 1 < argc && argv[i + 1][0] != L'-') {
                 dll_path = argv[++i];
             }
             continue;
@@ -138,15 +189,14 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     if (dll_path.empty()) {
-        // Default: the DLL sitting next to the installer executable.
-        wchar_t module_path[MAX_PATH * 2]{};
-        const DWORD length = GetModuleFileNameW(nullptr, module_path, static_cast<DWORD>(std::size(module_path)));
-        if (length == 0 || length >= std::size(module_path)) {
+        dll_path = default_dll_path();
+        if (dll_path.empty()) {
             return fail(L"unable to resolve the installer path", GetLastError());
         }
-        dll_path = module_path;
-        const std::size_t separator = dll_path.find_last_of(L"\/");
-        dll_path = separator == std::wstring::npos ? std::wstring(kDllName) : dll_path.substr(0, separator + 1) + kDllName;
+    }
+
+    if (command == L"--in-place") {
+        return do_install_in_place(dll_path);
     }
     return do_install(dll_path);
 }

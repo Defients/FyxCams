@@ -29,6 +29,36 @@ The media source COM class must be registered machine-wide because Frame Server 
 .\FyxCam.Install.exe --install
 ```
 
+If the registration is missing, the controller detects it at startup and
+offers to run this step for you (one UAC prompt).
+
+## Portable mode
+
+Fully zero-install operation is impossible for any Windows virtual camera:
+Frame Server is a system service that loads the camera DLL in its own
+process, and cross-process COM activation can only resolve through the
+machine-wide registry. Every virtual camera product on Windows (including
+OBS) requires the same one-time elevated registration.
+
+What *is* possible — no copying, no Program Files, everything in one folder:
+
+```powershell
+.\FyxCam.Install.exe --in-place
+```
+
+This registers the DLL **where it already sits** instead of copying it to
+Program Files. Verified working with frames streaming end-to-end. Rules:
+
+- Do not move or delete the folder without `.\FyxCam.Install.exe --uninstall`
+  first (the registry points at the DLL path).
+- Keep the folder out of cloud-synced directories (OneDrive/Dropbox) — files
+  on demand can evict the DLL and break activation until re-downloaded.
+- Configs and logs still live in `%LOCALAPPDATA%\FyxCam` per machine; they
+  do not travel with the folder.
+
+Uninstalling (`--uninstall`) removes the registration keys regardless of
+which mode was used.
+
 To remove: `.\FyxCam.Install.exe --uninstall` (also elevated). Day-to-day camera use afterwards is per-user and does not require elevation.
 
 ## Use

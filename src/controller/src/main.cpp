@@ -419,6 +419,52 @@ void update_param_label_for_selection() {
 }
 
 // ---------------------------------------------------------------------------
+// One-time registration check
+// ---------------------------------------------------------------------------
+// Frame Server resolves the media source through machine-wide COM
+// registration; without it no camera can activate. The controller offers to
+// run the elevated installer once at startup rather than failing obscurely
+// when the user first presses Start.
+bool media_source_registered() {
+    HKEY key = nullptr;
+    const LONG result = RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Classes\\CLSID\\{5F1A8C42-9D3E-4B7A-A2E1-6C8D4F5B9A30}\\InProcServer32",
+        0, KEY_READ, &key);
+    if (result == ERROR_SUCCESS) {
+        RegCloseKey(key);
+        return true;
+    }
+    return false;
+}
+
+void offer_elevated_install(HWND parent) {
+    const int choice = MessageBoxW(
+        parent,
+        L"FyxCam needs a one-time elevated registration before virtual cameras can be created.\n\n"
+        L"Install now? (Windows will show a UAC prompt)\n\n"
+        L"For portable mode (no Program Files copy), run:\n"
+        L"  FyxCam.Install.exe --in-place\n"
+        L"from an administrator terminal instead.",
+        L"FyxCam first-run setup",
+        MB_YESNO | MB_ICONINFORMATION);
+    if (choice != IDYES) {
+        return;
+    }
+    wchar_t module_path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module_path, MAX_PATH);
+    std::wstring installer = std::filesystem::path(module_path).parent_path() / L"FyxCam.Install.exe";
+    const HINSTANCE result = ShellExecuteW(nullptr, L"runas", installer.c_str(), L"--install", nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<intptr_t>(result) <= 32) {
+        MessageBoxW(parent, L"Could not launch the installer. Run FyxCam.Install.exe --install as administrator.",
+                    L"FyxCam", MB_ICONERROR | MB_OK);
+    } else {
+        MessageBoxW(parent, L"Once the installer finishes, press Start to create your camera.",
+                    L"FyxCam", MB_ICONINFORMATION | MB_OK);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tray
 // ---------------------------------------------------------------------------
 void tray_add() {
@@ -665,6 +711,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
     }
 
     tray_add();
+    if (!media_source_registered()) {
+        offer_elevated_install(g_state.hwnd);
+    }
     ShowWindow(g_state.hwnd, show_command);
     UpdateWindow(g_state.hwnd);
 
