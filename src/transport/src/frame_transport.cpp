@@ -405,6 +405,26 @@ public:
         return read_frame_index(header_);
     }
 
+    bool writer_alive() const override {
+        if (header_ == nullptr) {
+            return false;
+        }
+        LARGE_INTEGER freq{};
+        LARGE_INTEGER now{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&now);
+        const auto* heartbeat = reinterpret_cast<volatile LONG64*>(&header_->writer_heartbeat_qpc);
+        LONG64 beats = 0;
+        static_assert(sizeof(beats) == sizeof(*heartbeat));
+        beats = *heartbeat;
+        if (beats == 0) {
+            return false;
+        }
+        const LONGLONG elapsed_ticks = now.QuadPart - static_cast<LONGLONG>(beats);
+        // Two seconds of silence declares the writer dead.
+        return elapsed_ticks >= 0 && elapsed_ticks < freq.QuadPart * 2;
+    }
+
 private:
     HANDLE file_ = nullptr;
     HANDLE mapping_ = nullptr;

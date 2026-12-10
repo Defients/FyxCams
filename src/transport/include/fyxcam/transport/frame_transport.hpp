@@ -59,6 +59,9 @@ public:
     virtual HRESULT read_latest(FrameCopy& output) = 0;
     virtual TransportState state() const = 0;
     virtual std::uint64_t last_frame_index() const = 0;
+    // True when the writer's heartbeat is fresh (within ~2 s). Cross-process
+    // safe: heartbeat values are machine-global QPC ticks.
+    virtual bool writer_alive() const = 0;
 };
 
 [[nodiscard]] TransportIdentity make_transport_identity(const AppPaths& paths, const std::wstring& instance_id);
