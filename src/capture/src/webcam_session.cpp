@@ -26,6 +26,34 @@ using Microsoft::WRL::ComPtr;
 namespace fyxcam::capture {
 namespace {
 
+std::vector<std::wstring> enumerate_webcam_devices_impl() {
+    std::vector<std::wstring> names;
+    HRESULT hr_init = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    if (FAILED(hr_init)) {
+        return names;
+    }
+    ComPtr<IMFAttributes> attrs;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1))) {
+        attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        IMFActivate** devices = nullptr;
+        UINT32 count = 0;
+        if (SUCCEEDED(MFEnumDeviceSources(attrs.Get(), &devices, &count))) {
+            for (UINT32 i = 0; i < count; ++i) {
+                wchar_t* name = nullptr;
+                UINT32 len = 0;
+                if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &len)) && name) {
+                    names.emplace_back(name);
+                    CoTaskMemFree(name);
+                }
+                devices[i]->Release();
+            }
+            CoTaskMemFree(devices);
+        }
+    }
+    MFShutdown();
+    return names;
+}
+
 class WebcamSession : public ICaptureSession {
 public:
     WebcamSession(const InstanceConfig& config, transport::IFrameTransportWriter& writer)
@@ -290,6 +318,10 @@ std::unique_ptr<ICaptureSession> create_webcam_session(
     const InstanceConfig& config,
     transport::IFrameTransportWriter& frame_writer) {
     return std::make_unique<WebcamSession>(config, frame_writer);
+}
+
+std::vector<std::wstring> enumerate_webcam_devices() {
+    return enumerate_webcam_devices_impl();
 }
 
 } // namespace fyxcam::capture

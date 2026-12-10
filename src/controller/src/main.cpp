@@ -17,11 +17,14 @@
 #include "fyxcam/common/logging.hpp"
 #include "fyxcam/common/paths.hpp"
 #include "fyxcam/transport/frame_transport.hpp"
+#include "fyxcam/capture/capture_session.hpp"
 
 #include <algorithm>
 #include <filesystem>
 #include <map>
 #include <string>
+#include <mutex>
+#include <cstring>
 #include <vector>
 
 #include <windows.h>
@@ -35,6 +38,10 @@ namespace {
 constexpr int IDC_INSTANCE_LIST = 100;
 constexpr int IDC_NEW_INSTANCE = 101;
 constexpr int IDC_NEW_INSTANCE_MENU = 112;
+constexpr int IDC_PREVIEW_TOGGLE = 113;
+constexpr int IDC_PREVIEW_SURFACE = 114;
+constexpr UINT_PTR PREVIEW_TIMER_ID = 2;
+constexpr UINT PREVIEW_TIMER_MS = 200;
 constexpr int IDC_SOURCE_TYPE = 102;
 constexpr int IDC_SOURCE_PARAM_LABEL = 103;
 constexpr int IDC_SOURCE_PARAM = 104;
@@ -57,7 +64,7 @@ constexpr UINT_PTR POLL_TIMER_ID = 1;
 constexpr UINT POLL_TIMER_MS = 1000;
 
 constexpr int WINDOW_WIDTH = 470;
-constexpr int WINDOW_HEIGHT = 300;
+constexpr int WINDOW_HEIGHT = 500;
 constexpr wchar_t kWindowClassName[] = L"FyxCamControllerWindow";
 constexpr wchar_t kWindowTitle[] = L"FyxCam";
 
@@ -91,9 +98,19 @@ struct ControllerState {
     std::wstring selected_instance;
     std::map<std::wstring, TrackedProcess> processes;
     bool exiting = false;
+    std::unique_ptr<fyxcam::capture::ICaptureSession> preview_session;
+    HWND preview_surface = nullptr;
+    HWND preview_toggle = nullptr;
+    bool preview_active = false;
+    std::wstring preview_error;
 };
 
 ControllerState g_state;
+
+// Defined further below; needed by earlier functions.
+void stop_preview();
+void start_preview();
+void populate_source_param_combo();
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -190,6 +207,7 @@ void load_fields(const std::wstring& instance_id) {
     }
 
     SendMessageW(g_state.source_type, CB_SETCURSEL, type_index, 0);
+    populate_source_param_combo();
     SetWindowTextW(g_state.source_param_label, param_label.c_str());
     SetWindowTextW(g_state.source_param, param.c_str());
     set_edit_number(g_state.width_edit, config.output.width);
@@ -270,6 +288,8 @@ void start_capture(const std::wstring& instance_id) {
     if (is_instance_running(instance_id)) {
         return;
     }
+    // The preview may hold the same source (fatal for webcams); drop it.
+    stop_preview();
     save_fields(instance_id);
 
     const std::filesystem::path exe = capture_exe_path();
@@ -479,6 +499,181 @@ void update_param_label_for_selection() {
 }
 
 // ---------------------------------------------------------------------------
+// Source enumeration for the picker combos
+// ---------------------------------------------------------------------------
+struct MonitorEntry {
+    std::uint32_t index = 0;
+    std::wstring label;
+};
+
+std::vector<MonitorEntry> enumerate_monitors() {
+    std::vector<MonitorEntry> result;
+    struct Ctx { std::vector<MonitorEntry>* out; };
+    Ctx ctx{&result};
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* ctx = reinterpret_cast<Ctx*>(lp);
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(monitor, &info)) {
+            MonitorEntry entry;
+            entry.index = static_cast<std::uint32_t>(ctx->out->size());
+            const int w = info.rcMonitor.right - info.rcMonitor.left;
+            const int h = info.rcMonitor.bottom - info.rcMonitor.top;
+            entry.label = std::to_wstring(entry.index) + L" - " + info.szDevice +
+                L" (" + std::to_wstring(w) + L"x" + std::to_wstring(h) +
+                ((info.dwFlags & MONITORINFOF_PRIMARY) ? L", primary" : L"") + L")";
+            ctx->out->push_back(entry);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return result;
+}
+
+std::vector<std::wstring> enumerate_window_titles() {
+    std::vector<std::wstring> result;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* out = reinterpret_cast<std::vector<std::wstring>*>(lp);
+        if (!IsWindowVisible(hwnd)) {
+            return TRUE;
+        }
+        const int length = GetWindowTextLengthW(hwnd);
+        if (length < 3) {
+            return TRUE;
+        }
+        std::wstring title(length + 1, L'\0');
+        GetWindowTextW(hwnd, title.data(), length + 1);
+        title.resize(length);
+        if (title != L"FyxCam") {
+            out->push_back(title);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&result));
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Live preview: an in-process capture session writing into memory
+// ---------------------------------------------------------------------------
+// Implements the transport writer interface but keeps the newest frame in a
+// plain buffer. The capture code is identical to what the capture process
+// runs, so the preview shows exactly what the camera will carry.
+class PreviewWriter final : public fyxcam::transport::IFrameTransportWriter {
+public:
+    HRESULT write_frame(const fyxcam::transport::FrameView& frame) override {
+        if (frame.payload == nullptr || frame.width == 0 || frame.height == 0) {
+            return E_INVALIDARG;
+        }
+        std::lock_guard lock(mutex_);
+        const std::size_t row_bytes = static_cast<std::size_t>(frame.width) * 4;
+        pixels_.resize(row_bytes * frame.height);
+        const std::size_t stride = frame.stride_bytes >= row_bytes ? frame.stride_bytes : row_bytes;
+        for (std::uint32_t y = 0; y < frame.height; ++y) {
+            std::memcpy(pixels_.data() + row_bytes * y, frame.payload + stride * y, row_bytes);
+        }
+        width_ = frame.width;
+        height_ = frame.height;
+        has_frame_ = true;
+        return S_OK;
+    }
+    void set_state(fyxcam::transport::TransportState) override {}
+    void update_heartbeat() override {}
+
+    bool grab_frame(std::vector<std::uint8_t>& out, std::uint32_t& w, std::uint32_t& h) {
+        std::lock_guard lock(mutex_);
+        if (!has_frame_) {
+            return false;
+        }
+        out = pixels_;
+        w = width_;
+        h = height_;
+        return true;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::uint8_t> pixels_;
+    std::uint32_t width_ = 0;
+    std::uint32_t height_ = 0;
+    bool has_frame_ = false;
+};
+
+PreviewWriter g_preview_writer;
+
+fyxcam::InstanceConfig build_preview_config() {
+    fyxcam::InstanceConfig config = fyxcam::InstanceConfig::make_default(L"preview");
+    const int type_index = static_cast<int>(SendMessageW(g_state.source_type, CB_GETCURSEL, 0, 0));
+    const std::wstring param = get_window_text_string(g_state.source_param);
+    switch (type_index) {
+    case 0:
+        config.source.type = fyxcam::CaptureSourceType::monitor;
+        config.source.monitor.index = static_cast<std::uint32_t>(std::wcstoul(param.c_str(), nullptr, 10));
+        break;
+    case 1:
+        config.source.type = fyxcam::CaptureSourceType::window;
+        config.source.window.title_hint = param;
+        config.source.window.hwnd = 0;
+        break;
+    case 2:
+        config.source.type = fyxcam::CaptureSourceType::webcam;
+        config.source.webcam.device_name_filter = param;
+        break;
+    }
+    // Small and slow: enough to judge framing, cheap enough to run open.
+    config.output.width = 480;
+    config.output.height = 270;
+    config.output.fps = 10;
+    return config;
+}
+
+void stop_preview() {
+    if (g_state.preview_session) {
+        g_state.preview_session->stop();
+        g_state.preview_session.reset();
+    }
+    g_state.preview_active = false;
+    if (g_state.preview_toggle) {
+        SetWindowTextW(g_state.preview_toggle, L"Preview");
+    }
+}
+
+void start_preview() {
+    stop_preview();
+    g_state.preview_error.clear();
+    const fyxcam::InstanceConfig config = build_preview_config();
+    std::wstring error;
+    auto session = fyxcam::capture::create_capture_session(config, g_preview_writer, error);
+    if (session == nullptr || FAILED(session->start())) {
+        g_state.preview_error = error.empty() ? L"preview unavailable" : error;
+        return;
+    }
+    g_state.preview_session = std::move(session);
+    g_state.preview_active = true;
+    SetWindowTextW(g_state.preview_toggle, L"Stop preview");
+}
+
+// Populates the source parameter combo with real, currently available
+// sources for the selected type. The combo stays editable for custom input.
+void populate_source_param_combo() {
+    SendMessageW(g_state.source_param, CB_RESETCONTENT, 0, 0);
+    const int type_index = static_cast<int>(SendMessageW(g_state.source_type, CB_GETCURSEL, 0, 0));
+    if (type_index == 0) {
+        for (const auto& monitor : enumerate_monitors()) {
+            SendMessageW(g_state.source_param, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(monitor.label.c_str()));
+        }
+    } else if (type_index == 1) {
+        for (const auto& title : enumerate_window_titles()) {
+            SendMessageW(g_state.source_param, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(title.c_str()));
+        }
+    } else {
+        for (const auto& name : fyxcam::capture::enumerate_webcam_devices()) {
+            SendMessageW(g_state.source_param, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // One-time registration check
 // ---------------------------------------------------------------------------
 // Frame Server resolves the media source through machine-wide COM
@@ -619,8 +814,8 @@ void build_controls(HWND hwnd) {
     SendMessageW(g_state.source_type, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Webcam"));
 
     g_state.source_param_label = create_label(L"Monitor index:", px, 56, pw, hwnd);
-    g_state.source_param = create_control(L"EDIT", L"0", ES_AUTOHSCROLL,
-                                          px, 74, pw, 22, IDC_SOURCE_PARAM, hwnd);
+    g_state.source_param = create_control(L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL,
+                                          px, 74, pw, 200, IDC_SOURCE_PARAM, hwnd);
 
     create_label(L"Width", px, 104, 60, hwnd);
     g_state.width_edit = create_control(L"EDIT", L"1280", ES_AUTOHSCROLL,
@@ -643,6 +838,52 @@ void build_controls(HWND hwnd) {
 
     create_label(L"Status", px, 240, 40, hwnd);
     g_state.status_text = create_label(L"", px + 45, 240, pw - 45, hwnd);
+
+    g_state.preview_toggle = create_control(L"BUTTON", L"Preview", BS_PUSHBUTTON,
+                                            px, 266, 90, 24, IDC_PREVIEW_TOGGLE, hwnd);
+    g_state.preview_surface = create_control(L"STATIC", L"", SS_OWNERDRAW | SS_NOTIFY,
+                                             px, 296, pw, 166, IDC_PREVIEW_SURFACE, hwnd);
+}
+
+// Paints the newest preview frame letterboxed into the owner-drawn surface,
+// or a status line when no frame is available yet.
+void paint_preview_surface(const DRAWITEMSTRUCT& item) {
+    RECT rc = item.rcItem;
+    HDC dc = item.hDC;
+    FillRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+
+    std::vector<std::uint8_t> pixels;
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    if (g_state.preview_active && g_preview_writer.grab_frame(pixels, w, h)) {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = static_cast<LONG>(w);
+        info.bmiHeader.biHeight = -static_cast<LONG>(h); // top-down rows
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        const double surface_w = static_cast<double>(rc.right - rc.left);
+        const double surface_h = static_cast<double>(rc.bottom - rc.top);
+        const double scale = (std::min)(surface_w / w, surface_h / h);
+        const int dw = static_cast<int>(w * scale);
+        const int dh = static_cast<int>(h * scale);
+        const int dx = rc.left + static_cast<int>((surface_w - dw) / 2);
+        const int dy = rc.top + static_cast<int>((surface_h - dh) / 2);
+        SetStretchBltMode(dc, HALFTONE);
+        StretchDIBits(dc, dx, dy, dw, dh, 0, 0, w, h, pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+        return;
+    }
+
+    SetTextColor(dc, RGB(160, 160, 160));
+    SetBkMode(dc, TRANSPARENT);
+    std::wstring text = L"preview off";
+    if (!g_state.preview_error.empty()) {
+        text = g_state.preview_error;
+    } else if (g_state.preview_active) {
+        text = L"waiting for frames...";
+    }
+    DrawTextW(dc, text.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -651,12 +892,25 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         build_controls(hwnd);
         refresh_instance_list(L"");
         SetTimer(hwnd, POLL_TIMER_ID, POLL_TIMER_MS, nullptr);
+        SetTimer(hwnd, PREVIEW_TIMER_ID, PREVIEW_TIMER_MS, nullptr);
         return 0;
+
+    case WM_DRAWITEM: {
+        const auto* draw_item = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+        if (draw_item != nullptr && draw_item->CtlID == IDC_PREVIEW_SURFACE) {
+            paint_preview_surface(*draw_item);
+            return TRUE;
+        }
+        return 0;
+    }
 
     case WM_TIMER:
         if (wparam == POLL_TIMER_ID) {
             poll_processes();
             update_status();
+        }
+        if (wparam == PREVIEW_TIMER_ID && g_state.preview_active) {
+            InvalidateRect(g_state.preview_surface, nullptr, FALSE);
         }
         return 0;
 
@@ -675,6 +929,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         }
         if (id == IDC_SOURCE_TYPE && notification == CBN_SELCHANGE) {
             update_param_label_for_selection();
+            populate_source_param_combo();
             return 0;
         }
         if (id == IDC_NEW_INSTANCE) {
@@ -687,6 +942,30 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         }
         if (id == IDM_DELETE_INSTANCE) {
             delete_selected_instance();
+            return 0;
+        }
+        if (id == IDC_PREVIEW_TOGGLE) {
+            if (is_instance_running(g_state.selected_instance)) {
+                return 0; // never share devices with a live capture
+            }
+            if (g_state.preview_active) {
+                stop_preview();
+            } else {
+                start_preview();
+            }
+            InvalidateRect(g_state.preview_surface, nullptr, TRUE);
+            return 0;
+        }
+        if (id == IDC_SOURCE_PARAM && notification == CBN_SELCHANGE) {
+            // Monitor entries are decorated; reduce the edit text to the
+            // bare leading index the capture config expects.
+            const int type_index = static_cast<int>(SendMessageW(g_state.source_type, CB_GETCURSEL, 0, 0));
+            if (type_index == 0) {
+                const int sel = static_cast<int>(SendMessageW(g_state.source_param, CB_GETCURSEL, 0, 0));
+                if (sel >= 0) {
+                    SetWindowTextW(g_state.source_param, std::to_wstring(sel).c_str());
+                }
+            }
             return 0;
         }
         if (id == IDC_SAVE) {
@@ -742,14 +1021,17 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
 
     case WM_CLOSE:
         // Close-to-tray: hide rather than exit. Exit happens via tray menu.
+        stop_preview();
         ShowWindow(hwnd, SW_HIDE);
         return 0;
 
     case WM_DESTROY:
         g_state.exiting = true;
+        stop_preview();
         stop_all_captures();
         tray_remove();
         KillTimer(hwnd, POLL_TIMER_ID);
+        KillTimer(hwnd, PREVIEW_TIMER_ID);
         PostQuitMessage(0);
         return 0;
     }

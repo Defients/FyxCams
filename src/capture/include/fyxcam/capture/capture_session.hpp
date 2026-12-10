@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace fyxcam::capture {
 
@@ -32,6 +33,9 @@ public:
     const InstanceConfig& config,
     transport::IFrameTransportWriter& frame_writer,
     std::wstring& error_message);
+
+// Enumerates video capture device friendly names for source pickers.
+[[nodiscard]] std::vector<std::wstring> enumerate_webcam_devices();
 
 [[nodiscard]] std::unique_ptr<ICaptureSession> create_webcam_session(
     const InstanceConfig& config,
