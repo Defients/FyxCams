@@ -35,7 +35,7 @@ struct alignas(8) FrameHeader {
     std::uint32_t fps_denominator;
     std::uint32_t state;
     std::uint32_t writer_process_id;
-    std::uint32_t flags;
+    std::uint32_t payload_size_bytes;
 
     // Even when stable. The writer increments to odd before mutation and to the
     // next even value after mutation; readers retry while odd or changing.
