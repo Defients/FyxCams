@@ -16,6 +16,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -177,6 +178,36 @@ private:
         }
     }
 
+    // Bilinear BGRA resample. Webcams deliver their native resolution while
+    // the camera pipeline requires frames at the configured output size, so
+    // mismatched input is scaled here before entering the transport.
+    static void scale_bgra_bilinear(
+        const std::uint8_t* src, std::uint32_t sw, std::uint32_t sh,
+        std::uint8_t* dst, std::uint32_t dw, std::uint32_t dh) {
+        for (std::uint32_t y = 0; y < dh; ++y) {
+            const double fy = (static_cast<double>(y) + 0.5) * sh / dh - 0.5;
+            const std::uint32_t y0 = static_cast<std::uint32_t>(std::max(0.0, std::floor(fy)));
+            const std::uint32_t y1 = std::min(y0 + 1, sh - 1);
+            const double wy = fy - std::floor(fy);
+            for (std::uint32_t x = 0; x < dw; ++x) {
+                const double fx = (static_cast<double>(x) + 0.5) * sw / dw - 0.5;
+                const std::uint32_t x0 = static_cast<std::uint32_t>(std::max(0.0, std::floor(fx)));
+                const std::uint32_t x1 = std::min(x0 + 1, sw - 1);
+                const double wx = fx - std::floor(fx);
+                const std::uint8_t* p00 = src + (static_cast<size_t>(y0) * sw + x0) * 4;
+                const std::uint8_t* p01 = src + (static_cast<size_t>(y0) * sw + x1) * 4;
+                const std::uint8_t* p10 = src + (static_cast<size_t>(y1) * sw + x0) * 4;
+                const std::uint8_t* p11 = src + (static_cast<size_t>(y1) * sw + x1) * 4;
+                std::uint8_t* out = dst + (static_cast<size_t>(y) * dw + x) * 4;
+                for (int c = 0; c < 4; ++c) {
+                    const double top = p00[c] * (1.0 - wx) + p01[c] * wx;
+                    const double bottom = p10[c] * (1.0 - wx) + p11[c] * wx;
+                    out[c] = static_cast<std::uint8_t>(top * (1.0 - wy) + bottom * wy + 0.5);
+                }
+            }
+        }
+    }
+
     void capture_loop() {
         std::vector<std::uint8_t> frame_buffer;
         while (running_) {
@@ -207,16 +238,27 @@ private:
             DWORD length = 0;
             if (FAILED(buffer->Lock(&data, nullptr, &length))) continue;
 
-            const std::uint32_t width = actual_width_ != 0 ? actual_width_ : config_.output.width;
-            const std::uint32_t height = actual_height_ != 0 ? actual_height_ : config_.output.height;
-            const std::size_t expected = static_cast<std::size_t>(width) * height * 4;
-            if (length >= expected) {
+            const std::uint32_t src_width = actual_width_ != 0 ? actual_width_ : config_.output.width;
+            const std::uint32_t src_height = actual_height_ != 0 ? actual_height_ : config_.output.height;
+            const std::size_t src_expected = static_cast<std::size_t>(src_width) * src_height * 4;
+            if (length >= src_expected) {
+                const std::uint32_t out_width = config_.output.width;
+                const std::uint32_t out_height = config_.output.height;
+                const std::uint8_t* payload = data;
+                if (src_width != out_width || src_height != out_height) {
+                    const std::size_t out_bytes = static_cast<std::size_t>(out_width) * out_height * 4;
+                    if (scaled_buffer_.size() < out_bytes) {
+                        scaled_buffer_.resize(out_bytes);
+                    }
+                    scale_bgra_bilinear(data, src_width, src_height, scaled_buffer_.data(), out_width, out_height);
+                    payload = scaled_buffer_.data();
+                }
                 transport::FrameView view{};
-                view.payload = data;
-                view.payload_bytes = expected;
-                view.width = width;
-                view.height = height;
-                view.stride_bytes = width * 4;
+                view.payload = payload;
+                view.payload_bytes = static_cast<std::size_t>(out_width) * out_height * 4;
+                view.width = out_width;
+                view.height = out_height;
+                view.stride_bytes = out_width * 4;
                 view.pixel_format = PixelFormat::bgra32;
                 view.frame_timestamp_100ns = timestamp;
                 view.source_timestamp_100ns = timestamp;
@@ -238,6 +280,7 @@ private:
     ComPtr<IMFSourceReader> reader_;
     std::uint32_t actual_width_ = 0;
     std::uint32_t actual_height_ = 0;
+    std::vector<std::uint8_t> scaled_buffer_;
     std::thread capture_thread_;
 };
 

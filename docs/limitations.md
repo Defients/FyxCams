@@ -39,12 +39,9 @@
   wide (HKLM) because FrameServer loads it in a service context. Reinstall
   with `FyxCam.Install.exe` after updating the DLL; stop the FrameServer
   service if the file is locked.
-- **Resolution mismatch produces black frames.** The camera pipeline requires
-  the transport frames to exactly match the configured camera output size.
-  A webcam source delivering native 640x480 into a camera configured for
-  1280x720 currently yields black frames — configure the instance output to
-  match the webcam's native resolution. Automatic scaling of webcam input is
-  a known gap.
+- **Webcam scaling is CPU bilinear.** Webcam input is resampled to the
+  configured output size in the capture process (aspect ratio preserved only
+  when configured to match). GPU-accelerated scaling is a future optimization.
 - **Color conversion is BT.601 studio swing** for the BGRA→NV12 conversion.
   The media type does not tag color primaries; consumer apps that assume
   BT.709 for HD content may render slightly shifted colors.
