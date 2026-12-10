@@ -413,10 +413,9 @@ public:
         LARGE_INTEGER now{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&now);
-        const auto* heartbeat = reinterpret_cast<volatile LONG64*>(&header_->writer_heartbeat_qpc);
-        LONG64 beats = 0;
-        static_assert(sizeof(beats) == sizeof(*heartbeat));
-        beats = *heartbeat;
+        // 64-bit volatile loads are atomic on x64; the heartbeat is
+        // machine-global QPC ticks written by the writer process.
+        const std::uint64_t beats = header_->writer_heartbeat_qpc;
         if (beats == 0) {
             return false;
         }

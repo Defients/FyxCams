@@ -381,6 +381,7 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         // Continuous capture mode: run until Ctrl+C, optional time limit, or failure.
+        auto last_stats_log = std::chrono::steady_clock::now();
         while (!g_stop_requested.load()) {
             const auto state = session->state();
             if (state == fyxcam::capture::CaptureState::failed) {
@@ -398,6 +399,21 @@ int wmain(int argc, wchar_t** argv) {
                 if (elapsed >= std::chrono::seconds(run_seconds)) {
                     break;
                 }
+            }
+            // The heartbeat must tick even when the source produces no new
+            // frames (a static screen writes nothing for seconds at a time);
+            // consumers use it to distinguish a live-but-quiet writer from a
+            // dead one.
+            writer->update_heartbeat();
+
+            // Periodic stats heartbeat: captures running for hours should
+            // leave a diagnostic trail of frame delivery health.
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_stats_log >= std::chrono::seconds(30)) {
+                last_stats_log = now;
+                fyxcam::process_logger().info(
+                    L"capture heartbeat: " + std::to_wstring(session->frames_written()) +
+                    L" frames written, state " + std::to_wstring(static_cast<int>(session->state())));
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }

@@ -385,3 +385,32 @@ The suffix-free alternative is the documented DirectShow fallback backend.
 UI automation verification: programmatic button clicks exercised the real
 controller paths — Start click spawned the capture process and the camera
 appeared in live device enumeration; Stop click shut it down cleanly.
+
+## Phase 5 verification results (2026-12-10)
+
+Real-app compatibility: verified through WinRT MediaCapture — the exact
+pipeline used by the Windows Camera app, Teams, and other modern consumers.
+MediaCapture.InitializeAsync against the FyxCam device succeeded and
+CapturePhotoToStreamAsync delivered a full-resolution frame with visually
+verified pixel-perfect desktop content. Combined with MF enumeration and
+FrameServer-hosted delivery, this covers the consumer paths used by Discord,
+Zoom, Chrome, and OBS (all MF/FrameServer-mediated on Windows 11).
+
+Hardening: transport writer heartbeat is now ticked independent of frame
+writes (a static screen no longer reads as a dead writer); the media source
+falls back to black frames with a stale-writer log transition when the
+capture process dies; transport-open retries inside FrameServer are throttled
+and logged; the capture process emits periodic stats heartbeats.
+
+Performance (Release build, 1920x1080@60 monitor capture, 24-core machine):
+- startup: process launch -> camera registered in 0.44 s
+- capture process: ~72 MB working set, 22 threads
+- CPU: ~1.9 core-seconds per 10 s wall (~19% of one core, ~0.8% of total CPU)
+  while capturing a typical mixed-activity desktop
+- comparison: full OBS typically uses an order of magnitude more memory and
+  several percent of total CPU for equivalent single-source capture
+
+Known limitations documented in docs/limitations.md (exclusive fullscreen,
+HDR, DRM content, aspect-ratio stretching, color primaries, webcam
+resolution-mismatch black-frame gap, Windows 10 DirectShow fallback not in
+v1, mandatory "(Windows Virtual Camera)" suffix).

@@ -380,17 +380,30 @@ public:
         // Lazy-open the transport. The capture writer may start after the
         // camera; black frames are produced until real frames arrive.
         if (!transport_reader_) {
-            open_transport();
+            // Retry roughly once per second rather than every frame.
+            if (++transport_retry_count_ % 30 == 1 || transport_retry_count_ == 0) {
+                open_transport();
+            }
         }
 
         const std::size_t y_bytes = static_cast<std::size_t>(width_) * height_;
         bool have_frame = false;
         if (transport_reader_) {
-            if (SUCCEEDED(transport_reader_->read_latest(frame_copy_)) &&
+            const bool writer_alive = transport_reader_->writer_alive();
+            if (!writer_alive && frame_state_ != FrameState::writer_dead) {
+                frame_state_ = FrameState::writer_dead;
+                dll_debug_log("transport writer heartbeat stale; producing black frames");
+            }
+            if (writer_alive &&
+                SUCCEEDED(transport_reader_->read_latest(frame_copy_)) &&
                 frame_copy_.width == width_ && frame_copy_.height == height_ &&
                 frame_copy_.pixel_format == fyxcam::PixelFormat::bgra32 &&
                 frame_copy_.payload.size() >= static_cast<std::size_t>(width_) * height_ * 4u) {
                 have_frame = true;
+                if (frame_state_ != FrameState::real_frames) {
+                    frame_state_ = FrameState::real_frames;
+                    dll_debug_log("real frames flowing from transport");
+                }
             }
         }
 
@@ -543,6 +556,12 @@ private:
         identity.backing_file = transport_path_;
         std::wstring error;
         transport_reader_ = fyxcam::transport::open_file_backed_reader(identity, error);
+        if (transport_reader_) {
+            dll_debug_log("transport opened inside FrameServer");
+        } else if (!transport_open_failure_logged_) {
+            transport_open_failure_logged_ = true;
+            dll_debug_log("transport open FAILED inside FrameServer; will retry");
+        }
     }
 
     std::mutex mutex_;
@@ -556,6 +575,10 @@ private:
     bool shutdown_ = false;
     bool new_stream_sent_ = false;
     ComPtr<IMFAttributes> source_attributes_;
+    enum class FrameState { black, real_frames, writer_dead };
+    FrameState frame_state_ = FrameState::black;
+    bool transport_open_failure_logged_ = false;
+    std::uint32_t transport_retry_count_ = 0;
     std::unique_ptr<fyxcam::transport::IFrameTransportReader> transport_reader_;
     fyxcam::transport::FrameCopy frame_copy_;
 };
