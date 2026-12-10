@@ -308,3 +308,27 @@ file-backed memory mappings exactly as designed above. Two hard-won details:
 Verified live: 1920x1080@60 and 1280x720@30 monitor capture, window capture
 by title substring, BMP dumps visually confirmed as correct screen content
 with correct colors and scaling, clean process shutdown (exit code 0).
+
+
+## Phase 3 implementation notes (virtual camera, in progress)
+
+Implemented and committed: FyxCam.MFSource.dll (one-stream IMFMediaSource,
+NV12 output converted from BGRA transport frames with BT.601 math, black
+frames while capture is offline, pull-driven frame production in
+RequestSample, machine-wide DllRegisterServer/DllUnregisterServer), the
+IMFActivate attribute-forwarding activation pattern, MFCreateVirtualCamera
+registration in the capture process (--camera flag), and FyxCam.Install.exe
+(elevated copy to C:\Program Files\FyxCam + HKLM registration).
+
+Verified so far: elevated install succeeds, HKLM registration present,
+MFCreateVirtualCamera + attribute configuration return success.
+
+Open issue being debugged: the device node does not yet appear in the
+camera list. Registration success is asynchronous - Frame Server must still
+load the DLL and activate the media source. Next diagnostic steps:
+1. Use the sample's Scripts/Debug-FrameServer.ps1 to enable Frame Server
+   verbose logging and watch activation errors with DebugView.
+2. Common causes: Local Service ACLs on the DLL path, activation exceptions
+   in the media source constructor, missing MF_EVENT stream events.
+3. Installer path-resolution fallback has a backslash escaping bug at
+   src/installer/src/main.cpp find_last_of(L"/") - needs L"\/" repair.

@@ -14,7 +14,7 @@
 
 namespace {
 
-const wchar_t* kInstallDir = L"C:\Program Files\FyxCam";
+const wchar_t* kInstallDir = L"C:\\Program Files\\FyxCam";
 const wchar_t* kDllName = L"FyxCam.MFSource.dll";
 
 bool is_elevated() {
