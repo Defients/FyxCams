@@ -1,0 +1,34 @@
+#pragma once
+
+#include "fyxcam/common/config.hpp"
+#include "fyxcam/transport/frame_transport.hpp"
+
+#include <memory>
+#include <string>
+
+namespace fyxcam::capture {
+
+enum class CaptureState {
+    stopped,
+    starting,
+    running,
+    source_lost,
+    failed,
+};
+
+class ICaptureSession {
+public:
+    virtual ~ICaptureSession() = default;
+    virtual HRESULT start() = 0;
+    virtual HRESULT stop() = 0;
+    virtual CaptureState state() const = 0;
+};
+
+// Implemented in Phase 2 using Windows.Graphics.Capture. DXGI Desktop
+// Duplication is a monitor-only diagnostic fallback, not a second feature path.
+[[nodiscard]] std::unique_ptr<ICaptureSession> create_capture_session(
+    const InstanceConfig& config,
+    transport::IFrameTransportWriter& frame_writer,
+    std::wstring& error_message);
+
+} // namespace fyxcam::capture
