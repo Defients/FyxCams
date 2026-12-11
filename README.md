@@ -14,11 +14,11 @@ Turn monitors, windows and webcams into independently configured virtual cameras
 ![Version](https://img.shields.io/badge/version-1.0.0-C31D38?style=flat-square)
 ![INTEN I](https://img.shields.io/badge/design-INTEN%20I-100D0F?style=flat-square)
 
-[Features](#features) � [Quick start](#quick-start) � [Portable mode](#portable-mode) � [Build](#build) � [Technical details](#technical-details)
+[Features](#features) · [Quick start](#quick-start) · [Portable mode](#portable-mode) · [Build](#build) · [Technical details](#technical-details)
 
 <img src="docs/screenshots/fyxcams-main.jpg" width="1062" alt="FyxCams main application with Camera Bank, viewfinder and source controls">
 
-*INTEN I - The Original Impulse. Defiance by design. Nothing without intent.*
+*INTEN I — The Original Impulse. Defiance by design. Nothing without intent.*
 
 </div>
 
@@ -196,4 +196,3 @@ The Windows 11 capture pipeline, Media Foundation camera backend and multi-insta
 *Built by Deffy Pyah Urz.*
 
 </div>
-

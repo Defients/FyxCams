@@ -1,0 +1,14 @@
+build/
+out/
+.vs/
+*.user
+*.suo
+*.log
+
+# frame dump artifacts
+/0/
+/2/
+*.bmp
+
+# generated release packages
+dist/
