@@ -33,12 +33,31 @@ int run_source_test(const fyxcam::InstanceConfig& config, const fyxcam::AppPaths
     const fyxcam::transport::TransportIdentity identity =
         fyxcam::transport::make_transport_identity(paths, instance_id);
 
+    // Verify the DLL beside this executable rather than whichever copy is
+    // machine-registered. Production activation still uses COM registration.
     IClassFactory* factory = nullptr;
-    fyxcam::process_logger().info(L"[test] before cogetclassobject");
-    hr = CoGetClassObject(CLSID_FyxCamMediaSourceActivate, CLSCTX_INPROC_SERVER, nullptr, IID_PPV_ARGS(&factory));
-    fyxcam::process_logger().info(L"[test] cogetclassobject returned");
-    if (FAILED(hr)) {
-        std::wcerr << L"CoGetClassObject failed 0x" << std::hex << hr << std::dec << L" (is the DLL registered?)\n";
+    wchar_t module_path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module_path, MAX_PATH);
+    std::wstring source_dll_path = module_path;
+    const std::size_t slash = source_dll_path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        source_dll_path.resize(slash + 1);
+    }
+    source_dll_path += L"FyxCams.MFSource.dll";
+    HMODULE source_module = LoadLibraryW(source_dll_path.c_str());
+    if (source_module != nullptr) {
+        using DllGetClassObjectFn = HRESULT(WINAPI*)(REFCLSID, REFIID, LPVOID*);
+        const auto dll_get_class_object = reinterpret_cast<DllGetClassObjectFn>(
+            GetProcAddress(source_module, "DllGetClassObject"));
+        if (dll_get_class_object != nullptr) {
+            hr = dll_get_class_object(CLSID_FyxCamMediaSourceActivate, IID_PPV_ARGS(&factory));
+        }
+    }
+    if (factory == nullptr) {
+        hr = CoGetClassObject(CLSID_FyxCamMediaSourceActivate, CLSCTX_INPROC_SERVER, nullptr, IID_PPV_ARGS(&factory));
+    }
+    if (FAILED(hr) || factory == nullptr) {
+        std::wcerr << L"Could not activate FyxCams.MFSource 0x" << std::hex << hr << std::dec << L"\n";
         return 5;
     }
 
@@ -121,21 +140,34 @@ int run_source_test(const fyxcam::InstanceConfig& config, const fyxcam::AppPaths
     }
     std::wcout << L"start ok\n";
 
-    // Drive the stream manually: request a sample and pull it off the stream
-    // event queue the way a real consumer pipeline would.
+    // Drive the stream manually. The stream object is published through the
+    // source-level MENewStream event; IMFStreamDescriptor is only a descriptor
+    // and does not itself implement IMFMediaStream.
     IMFMediaStream* stream = nullptr;
-    hr = sd->QueryInterface(IID_PPV_ARGS(&stream));
-    std::wcout << L"[test] stream QI hr=0x" << std::hex << hr << std::dec << std::endl;
     sd->Release();
-    if (FAILED(hr) || stream == nullptr) {
-        // The stream descriptor does not expose the stream; fetch through events instead.
-        IMFMediaEvent* event = nullptr;
-        hr = source->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
-        if (FAILED(hr)) {
-            std::wcerr << L"no stream access path\n";
-            return 5;
+    for (int attempt = 0; attempt < 20 && stream == nullptr; ++attempt) {
+        IMFMediaEvent* source_event = nullptr;
+        hr = source->GetEvent(MF_EVENT_FLAG_NO_WAIT, &source_event);
+        if (FAILED(hr) || source_event == nullptr) {
+            Sleep(50);
+            continue;
         }
-        event->Release();
+        MediaEventType type;
+        source_event->GetType(&type);
+        if (type == MENewStream) {
+            PROPVARIANT value;
+            PropVariantInit(&value);
+            source_event->GetValue(&value);
+            if (value.vt == VT_UNKNOWN && value.punkVal != nullptr) {
+                value.punkVal->QueryInterface(IID_PPV_ARGS(&stream));
+            }
+            PropVariantClear(&value);
+        }
+        source_event->Release();
+    }
+    if (stream == nullptr) {
+        std::wcerr << L"MENewStream did not provide IMFMediaStream\n";
+        return 5;
     }
 
     bool got_sample = false;
@@ -154,9 +186,15 @@ int run_source_test(const fyxcam::InstanceConfig& config, const fyxcam::AppPaths
             }
         }
         std::wcout << L"[test] GetEvent hr=0x" << std::hex << hr << std::dec << L" got_event=" << (event != nullptr) << std::endl;
-        if (SUCCEEDED(hr) && event != nullptr) {
+        for (int drain = 0; event != nullptr && drain < 8; ++drain) {
             MediaEventType type;
             event->GetType(&type);
+            if (type != MEMediaSample) {
+                event->Release();
+                event = nullptr;
+                hr = stream->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
+                continue;
+            }
             if (type == MEMediaSample) {
                 PROPVARIANT value;
                 PropVariantInit(&value);

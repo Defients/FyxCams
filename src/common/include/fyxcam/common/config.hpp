@@ -63,6 +63,7 @@ struct OutputConfig {
     std::uint32_t height = 1080;
     std::uint32_t fps = 60;
     PixelFormat pixel_format = PixelFormat::bgra32;
+    bool adaptive = true;
 
     [[nodiscard]] VideoFormat video_format() const noexcept;
 };
@@ -98,7 +99,9 @@ struct InstanceConfig {
 [[nodiscard]] InstanceConfig parse_config_json(std::string_view json_text);
 [[nodiscard]] std::string config_to_json(const InstanceConfig& config);
 [[nodiscard]] InstanceConfig load_config_file(const std::filesystem::path& path);
-void save_config_file(const std::filesystem::path& path, const InstanceConfig& config);
+enum class ConfigWriteMode { replace, create_new };
+void save_config_file(const std::filesystem::path& path, const InstanceConfig& config,
+                      ConfigWriteMode mode = ConfigWriteMode::replace);
 
 [[nodiscard]] std::wstring pixel_format_name(PixelFormat format);
 [[nodiscard]] PixelFormat parse_pixel_format(std::wstring_view value);

@@ -9,6 +9,13 @@
 
 namespace fyxcam::capture {
 
+enum class CaptureExitCode : DWORD {
+    success = 0,
+    runtime_failure = 4,
+    source_lost = 5,
+    camera_removal_failed = 6,
+};
+
 enum class CaptureState {
     stopped,
     starting,
@@ -34,8 +41,20 @@ public:
     transport::IFrameTransportWriter& frame_writer,
     std::wstring& error_message);
 
+struct WebcamDeviceInfo {
+    std::wstring name;
+    // True for Phone Link / Cross Device virtual cameras. Activating one
+    // wakes the paired phone's camera, so callers must never open it as a
+    // side effect of merely listing or previewing devices.
+    bool phone_camera = false;
+};
+
 // Enumerates video capture device friendly names for source pickers.
 [[nodiscard]] std::vector<std::wstring> enumerate_webcam_devices();
+
+// Like enumerate_webcam_devices, but also classifies each device without
+// activating it.
+[[nodiscard]] std::vector<WebcamDeviceInfo> enumerate_webcam_device_info();
 
 [[nodiscard]] std::unique_ptr<ICaptureSession> create_webcam_session(
     const InstanceConfig& config,

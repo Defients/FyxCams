@@ -1,4 +1,4 @@
-// FyxCam.Install.exe - one-time elevated installation of the media source.
+// FyxCams.Install.exe - one-time elevated installation of the media source.
 //
 // The Frame Server service loads virtual camera media sources, so the COM
 // registration must be machine-wide (HKLM) and the DLL must live somewhere
@@ -21,7 +21,7 @@
 namespace {
 
 const wchar_t* kInstallDir = L"C:\\Program Files\\FyxCam";
-const wchar_t* kDllName = L"FyxCam.MFSource.dll";
+const wchar_t* kDllName = L"FyxCams.MFSource.dll";
 const wchar_t* kClsidKeyPath = L"SOFTWARE\\Classes\\CLSID\\{5F1A8C42-9D3E-4B7A-A2E1-6C8D4F5B9A30}";
 const wchar_t* kInprocKeyPath = L"SOFTWARE\\Classes\\CLSID\\{5F1A8C42-9D3E-4B7A-A2E1-6C8D4F5B9A30}\\InProcServer32";
 
@@ -64,7 +64,7 @@ int call_dll_export(const std::wstring& path, const char* export_name, const wch
 int do_install(const std::wstring& source_dll) {
     if (!is_elevated()) {
         std::wcerr << L"FyxCam install error: installation requires elevation.\n"
-                   << L"Re-run from an administrator terminal: FyxCam.Install.exe --install\n";
+                   << L"Re-run from an administrator terminal: FyxCams.Install.exe --install\n";
         return 4;
     }
 
@@ -78,7 +78,7 @@ int do_install(const std::wstring& source_dll) {
     system("net stop FrameServer >nul 2>nul");
 
     if (!CopyFileW(source_dll.c_str(), target.c_str(), FALSE)) {
-        return fail(L"unable to copy FyxCam.MFSource.dll into place", GetLastError());
+        return fail(L"unable to copy FyxCams.MFSource.dll into place", GetLastError());
     }
 
     const int rc = call_dll_export(target, "DllRegisterServer", L"DllRegisterServer failed");
@@ -139,7 +139,7 @@ int do_uninstall() {
 
 void print_usage() {
     std::wcout << L"FyxCam Installer\n"
-               << L"  --install [dll-path]  Copy FyxCam.MFSource.dll to Program Files and register it (elevated)\n"
+               << L"  --install [dll-path]  Copy FyxCams.MFSource.dll to Program Files and register it (elevated)\n"
                << L"  --in-place [dll-path] Register the DLL where it sits; no copying (elevated, portable mode)\n"
                << L"  --uninstall           Remove the registration and installed DLL (elevated)\n"
                << L"  --help                Show this help\n";

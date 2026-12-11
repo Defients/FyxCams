@@ -3,8 +3,10 @@
 #include "fyxcam/common/logging.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <cwctype>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -106,61 +108,92 @@ HMONITOR resolve_monitor(const MonitorSourceConfig& config, std::wstring& error_
 }
 
 struct WindowSearchContext {
-    std::wstring title_hint;
-    std::wstring process_name;
-    HWND result = nullptr;
+    const WindowSourceConfig& config;
+    std::wstring title_filter;
+    HWND exact = nullptr;
+    HWND partial = nullptr;
+    unsigned int exact_count = 0;
+    unsigned int partial_count = 0;
 };
 
+std::wstring lowercase(std::wstring value) {
+    for (auto& ch : value) ch = static_cast<wchar_t>(towlower(ch));
+    return value;
+}
+
+bool is_capture_host_window(HWND hwnd) {
+    DWORD process_id = 0;
+    GetWindowThreadProcessId(hwnd, &process_id);
+    return process_id == GetCurrentProcessId();
+}
+
+std::wstring capture_window_title(HWND hwnd) {
+    // Same-process title queries can synchronously call the controller's UI
+    // thread while it is waiting for preview initialization.
+    if (!IsWindowVisible(hwnd) || is_capture_host_window(hwnd)) return {};
+    const int length = GetWindowTextLengthW(hwnd);
+    if (length <= 0) return {};
+    std::wstring title(static_cast<std::size_t>(length) + 1, L'\0');
+    title.resize(GetWindowTextW(hwnd, title.data(), length + 1));
+    return title;
+}
+
+bool matches_window_process(HWND hwnd, const std::wstring& expected) {
+    if (expected.empty()) return true;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t path[1024]{};
+    DWORD length = static_cast<DWORD>(std::size(path));
+    const bool read = QueryFullProcessImageNameW(process, 0, path, &length) != FALSE;
+    CloseHandle(process);
+    if (!read) return false;
+    const auto basename = std::wstring_view(path, length);
+    return CompareStringOrdinal(basename.substr(basename.find_last_of(L"\\/") + 1).data(), -1,
+                                expected.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
 BOOL CALLBACK window_enum_proc(HWND hwnd, LPARAM param) {
-    auto* context = reinterpret_cast<WindowSearchContext*>(param);
-    if (!IsWindowVisible(hwnd)) {
-        return TRUE;
-    }
+    auto& context = *reinterpret_cast<WindowSearchContext*>(param);
+    const auto title = lowercase(capture_window_title(hwnd));
+    if (title.empty() || title.find(context.title_filter) == std::wstring::npos ||
+        !matches_window_process(hwnd, context.config.process_name)) return TRUE;
 
-    wchar_t title[512]{};
-    const int title_length = GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
-    if (title_length <= 0) {
-        return TRUE;
+    if (title == context.title_filter) {
+        context.exact = hwnd;
+        ++context.exact_count;
+    } else {
+        context.partial = hwnd;
+        ++context.partial_count;
     }
-
-    const std::wstring title_string(title, static_cast<std::size_t>(title_length));
-    if (!context->title_hint.empty()) {
-        std::wstring haystack = title_string;
-        std::wstring needle = context->title_hint;
-        for (auto& ch : haystack) { ch = static_cast<wchar_t>(towlower(ch)); }
-        for (auto& ch : needle) { ch = static_cast<wchar_t>(towlower(ch)); }
-        if (haystack.find(needle) == std::wstring::npos) {
-            return TRUE;
-        }
-    }
-
-    context->result = hwnd;
-    return FALSE;
+    return TRUE;
 }
 
 HWND resolve_window(const WindowSourceConfig& config, std::wstring& error_message) {
+    const std::wstring filter = lowercase(config.title_hint);
     if (config.hwnd != 0) {
-        const HWND hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(config.hwnd));
-        if (!IsWindow(hwnd)) {
-            error_message = L"FyxCam capture window no longer exists";
-            return nullptr;
+        const HWND hwnd = reinterpret_cast<HWND>(config.hwnd);
+        const auto title = lowercase(capture_window_title(hwnd));
+        if ((filter.empty() ? IsWindowVisible(hwnd) && !is_capture_host_window(hwnd) : title == filter) &&
+            matches_window_process(hwnd, config.process_name)) {
+            return hwnd;
         }
-        return hwnd;
     }
 
-    if (!config.title_hint.empty()) {
-        WindowSearchContext context;
-        context.title_hint = config.title_hint;
-        context.process_name = config.process_name;
-        EnumWindows(window_enum_proc, reinterpret_cast<LPARAM>(&context));
-        if (context.result == nullptr) {
-            error_message = L"FyxCam could not find a visible window matching '" + config.title_hint + L"'";
-            return nullptr;
-        }
-        return context.result;
+    if (filter.empty()) {
+        error_message = L"Choose an available window or enter its title";
+        return nullptr;
     }
-
-    error_message = L"FyxCam window capture requires a window handle or title hint";
+    WindowSearchContext context{config, filter};
+    EnumWindows(window_enum_proc, reinterpret_cast<LPARAM>(&context));
+    if (context.exact_count == 1) return context.exact;
+    if (context.exact_count == 0 && context.partial_count == 1) return context.partial;
+    if (context.exact_count > 1 || context.partial_count > 1) {
+        error_message = L"Multiple windows match '" + config.title_hint + L"'. Choose the specific window in Browse.";
+    } else {
+        error_message = L"No visible window matches '" + config.title_hint + L"'";
+    }
     return nullptr;
 }
 
@@ -188,7 +221,6 @@ public:
         }
 
         init_result_ = E_UNEXPECTED;
-        init_error_.clear();
         state_.store(CaptureState::starting);
         capture_thread_ = std::thread([this] { run_capture_thread(); });
 
@@ -258,11 +290,15 @@ private:
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
         } catch (const winrt::hresult_error& init_error) {
             set_error(winrt_error_message(init_error, L"Unable to initialize COM for FyxCam capture"));
-            finish_initialization(E_FAIL);
+            state_.store(CaptureState::failed);
+            thread_id_.store(0);
+            finish_initialization(init_error.code());
             return;
         }
 
+        winrt::Windows::System::DispatcherQueueController dispatcher_controller{nullptr};
         try {
+            dispatcher_controller = create_dispatcher_queue_controller();
             hr = run_capture_loop(error);
         } catch (const winrt::hresult_error& capture_error) {
             error = winrt_error_message(capture_error);
@@ -275,9 +311,13 @@ private:
             hr = E_FAIL;
         }
 
+        const bool startup_pending = state_.load() == CaptureState::starting;
         if (FAILED(hr) && state_.load() != CaptureState::source_lost) {
             set_error(error);
             state_.store(CaptureState::failed);
+        }
+        if (startup_pending) {
+            finish_initialization(hr);
         }
         if (state_.load() == CaptureState::running) {
             state_.store(CaptureState::stopped);
@@ -285,6 +325,24 @@ private:
         writer_.set_state(
             state_.load() == CaptureState::failed ? transport::TransportState::error
                                                   : transport::TransportState::stopped);
+        if (dispatcher_controller) {
+            try {
+                // The queue is bound to this thread and must drain before COM
+                // is uninitialized, even if opening the source failed.
+                const auto shutdown = dispatcher_controller.ShutdownQueueAsync();
+                while (shutdown.Status() == winrt::Windows::Foundation::AsyncStatus::Started) {
+                    MSG message{};
+                    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                        DispatchMessageW(&message);
+                    }
+                    MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+                shutdown.GetResults();
+            } catch (const winrt::hresult_error& shutdown_error) {
+                process_logger().warning(winrt_error_message(shutdown_error, L"Shutting down capture dispatcher"));
+            }
+            dispatcher_controller = nullptr;
+        }
         process_logger().info(L"FyxCam capture thread finalizing COM");
         winrt::uninit_apartment();
         process_logger().info(L"FyxCam capture thread exiting");
@@ -299,8 +357,6 @@ private:
     }
 
     HRESULT run_capture_loop(std::wstring& error_message) {
-        auto dispatcher_controller = create_dispatcher_queue_controller();
-
         // D3D11 device. BGRA support is required by WGC frame pools.
         winrt::com_ptr<ID3D11Device> d3d_device;
         winrt::com_ptr<ID3D11DeviceContext> d3d_context;
@@ -335,7 +391,6 @@ private:
         }
         if (FAILED(hr)) {
             error_message = L"FyxCam could not create a Direct3D 11 device";
-            finish_initialization(hr);
             return hr;
         }
 
@@ -344,19 +399,20 @@ private:
         hr = CreateDirect3D11DeviceFromDXGIDevice(dxgi_device.get(), inspectable.put());
         if (FAILED(hr)) {
             error_message = L"FyxCam could not create the WinRT Direct3D device wrapper";
-            finish_initialization(hr);
             return hr;
         }
         const wgd3d::IDirect3DDevice winrt_device = inspectable.as<wgd3d::IDirect3DDevice>();
 
         // Resolve the capture source.
         wgc::GraphicsCaptureItem item{nullptr};
-        const auto interop_factory =
-            winrt::get_activation_factory<wgc::GraphicsCaptureItem>().as<IGraphicsCaptureItemInterop>();
+        // The name-based overload bypasses the C++/WinRT factory cache. The
+        // capture apartment can exit between previews, so keep these factories
+        // local to the capture thread.
+        const auto interop_factory = winrt::get_activation_factory<IGraphicsCaptureItemInterop>(
+            winrt::name_of<wgc::GraphicsCaptureItem>());
         if (config_.source.type == CaptureSourceType::monitor) {
             const HMONITOR monitor = resolve_monitor(config_.source.monitor, error_message);
             if (monitor == nullptr) {
-                finish_initialization(E_INVALIDARG);
                 return E_INVALIDARG;
             }
             hr = interop_factory->CreateForMonitor(
@@ -366,7 +422,6 @@ private:
         } else {
             const HWND hwnd = resolve_window(config_.source.window, error_message);
             if (hwnd == nullptr) {
-                finish_initialization(E_INVALIDARG);
                 return E_INVALIDARG;
             }
             hr = interop_factory->CreateForWindow(
@@ -375,10 +430,9 @@ private:
                 winrt::put_abi(item));
         }
         if (FAILED(hr) || item == nullptr) {
-            error_message = L"FyxCam could not create the capture item; "
-                            L"Windows.Graphics.Capture requires Windows 10 version 1903 or newer";
-            finish_initialization(FAILED(hr) ? hr : E_FAIL);
-            return FAILED(hr) ? hr : E_FAIL;
+            const HRESULT result = FAILED(hr) ? hr : E_FAIL;
+            error_message = hresult_message(result, L"Opening the selected capture source");
+            return result;
         }
 
         // The frame pool is sized to the SOURCE content size: WGC clips
@@ -390,7 +444,9 @@ private:
             native_size.Width,
             native_size.Height};
 
-        auto frame_pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+        const auto frame_pool_factory = winrt::get_activation_factory<wgc::IDirect3D11CaptureFramePoolStatics2>(
+            winrt::name_of<wgc::Direct3D11CaptureFramePool>());
+        auto frame_pool = frame_pool_factory.CreateFreeThreaded(
             winrt_device,
             wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,
@@ -411,14 +467,15 @@ private:
         hr = d3d_device->CreateTexture2D(&staging_desc, nullptr, staging_texture.put());
         if (FAILED(hr)) {
             error_message = L"FyxCam could not create the capture staging texture";
-            finish_initialization(hr);
             return hr;
         }
 
         const std::size_t row_bytes = static_cast<std::size_t>(native_size.Width) * 4u;
         std::vector<std::uint8_t> copy_buffer(row_bytes * static_cast<std::size_t>(native_size.Height));
         const std::size_t out_row_bytes = static_cast<std::size_t>(config_.output.width) * 4u;
-        std::vector<std::uint8_t> scaled_buffer(out_row_bytes * config_.output.height);
+        const bool needs_scaling = native_size.Width != static_cast<int>(config_.output.width) ||
+                                   native_size.Height != static_cast<int>(config_.output.height);
+        std::vector<std::uint8_t> scaled_buffer(needs_scaling ? out_row_bytes * config_.output.height : 0);
 
         LARGE_INTEGER qpc_frequency{};
         QueryPerformanceFrequency(&qpc_frequency);
@@ -426,13 +483,46 @@ private:
         const double frame_interval_seconds = 1.0 / static_cast<double>(target_fps);
 
         // Shared mutable state used by the frame-arrived callback. The callback
-        // runs on the frame pool's own thread, while this state is owned by the
-        // capture thread. It is safe because the capture thread blocks in the
-        // message pump until the callback registration is revoked below, and
-        // the callback never runs concurrently with itself.
+        // runs on free-threaded frame-pool worker threads while the objects it
+        // uses are owned by the capture thread, so both concurrent processing
+        // and teardown entry/exit must be synchronized explicitly.
         struct CallbackState {
             LARGE_INTEGER last_write_qpc{};
             bool have_last_write = false;
+            // CreateFreeThreaded does not serialize frame-arrived callbacks.
+            // The D3D immediate context, staging texture, and CPU scale
+            // buffers below are all single-threaded resources, so the whole
+            // frame-processing section must be serialized explicitly.
+            std::mutex processing_mutex;
+
+            // Free-threaded event revocation does not wait for callbacks that
+            // are already running (or that were dispatched concurrently).
+            // Track entry/exit explicitly so teardown cannot destroy the D3D
+            // context, staging texture, or scale buffers underneath one.
+            std::mutex lifecycle_mutex;
+            std::condition_variable callbacks_idle;
+            bool accepting_callbacks = true;
+            std::size_t active_callbacks = 0;
+        };
+        struct CallbackActivityGuard {
+            explicit CallbackActivityGuard(const std::shared_ptr<CallbackState>& state) : state(state) {
+                std::lock_guard lock(state->lifecycle_mutex);
+                if (state->accepting_callbacks) {
+                    ++state->active_callbacks;
+                    active = true;
+                }
+            }
+            ~CallbackActivityGuard() {
+                if (!active) {
+                    return;
+                }
+                std::lock_guard lock(state->lifecycle_mutex);
+                if (--state->active_callbacks == 0) {
+                    state->callbacks_idle.notify_all();
+                }
+            }
+            std::shared_ptr<CallbackState> state;
+            bool active = false;
         };
         auto callback_state = std::make_shared<CallbackState>();
 
@@ -460,7 +550,12 @@ private:
             }
         });
 
-        auto arrived_revoker = frame_pool.FrameArrived(winrt::auto_revoke, [&](auto&& pool, auto&&) {
+        auto arrived_revoker = frame_pool.FrameArrived(winrt::auto_revoke, [&, callback_state](auto&& pool, auto&&) {
+            const CallbackActivityGuard callback_activity(callback_state);
+            if (!callback_activity.active) {
+                return;
+            }
+            std::lock_guard processing_lock(callback_state->processing_mutex);
             // Drain every queued frame and process only the newest one. This
             // keeps latency low when delivery outpaces the target frame rate.
             wgc::Direct3D11CaptureFrame frame{nullptr};
@@ -514,6 +609,10 @@ private:
             }
 
             const auto* source = static_cast<const std::uint8_t*>(mapped.pData);
+            if (mapped.RowPitch < row_bytes) {
+                d3d_context->Unmap(staging_texture.get(), 0);
+                return;
+            }
             for (std::uint32_t row = 0; row < staging_desc.Height; ++row) {
                 std::memcpy(
                     copy_buffer.data() + static_cast<std::size_t>(row) * row_bytes,
@@ -529,7 +628,7 @@ private:
             const std::uint32_t sh = staging_desc.Height;
             const std::uint32_t dw = config_.output.width;
             const std::uint32_t dh = config_.output.height;
-            for (std::uint32_t y = 0; y < dh; ++y) {
+            if (needs_scaling) for (std::uint32_t y = 0; y < dh; ++y) {
                 const std::uint32_t sy = (std::min)((y * sh) / dh, sh - 1);
                 const std::uint32_t fy = ((y * sh) % dh) * 256 / dh;
                 const std::uint32_t sy2 = (std::min)(sy + 1, sh - 1);
@@ -554,8 +653,9 @@ private:
             }
 
             transport::FrameView view;
-            view.payload = scaled_buffer.data();
-            view.payload_bytes = scaled_buffer.size();
+            const auto& output = needs_scaling ? scaled_buffer : copy_buffer;
+            view.payload = output.data();
+            view.payload_bytes = output.size();
             view.width = config_.output.width;
             view.height = config_.output.height;
             view.stride_bytes = config_.output.width * 4u;
@@ -574,15 +674,20 @@ private:
             }
         });
 
-        session.StartCapture();
-        writer_.set_state(transport::TransportState::live);
-        state_.store(CaptureState::running);
-        process_logger().info(L"FyxCam capture session started");
-        finish_initialization(S_OK);
+        std::exception_ptr startup_error;
+        try {
+            session.StartCapture();
+            writer_.set_state(transport::TransportState::live);
+            state_.store(CaptureState::running);
+            process_logger().info(L"FyxCam capture session started");
+            finish_initialization(S_OK);
+        } catch (...) {
+            startup_error = std::current_exception();
+        }
 
         // Message pump. Required for GraphicsCaptureItem.Closed delivery.
         MSG message{};
-        while (!stop_requested_.load()) {
+        while (!startup_error && !stop_requested_.load()) {
             const BOOL result = GetMessageW(&message, nullptr, 0, 0);
             if (result == 0 || result == -1) {
                 break;
@@ -598,6 +703,13 @@ private:
 
         process_logger().info(L"FyxCam capture session stopping");
 
+        {
+            std::unique_lock lifecycle_lock(callback_state->lifecycle_mutex);
+            callback_state->accepting_callbacks = false;
+            callback_state->callbacks_idle.wait(lifecycle_lock, [&] {
+                return callback_state->active_callbacks == 0;
+            });
+        }
         // Teardown order matters for Windows.Graphics.Capture: stop producing
         // frames first, revoke event handlers while the objects they are
         // attached to are still open (revoking after Close() fast-fails inside
@@ -622,6 +734,7 @@ private:
         frame_pool = nullptr;
         item = nullptr;
         process_logger().info(L"FyxCam capture objects released");
+        if (startup_error) std::rethrow_exception(startup_error);
         return S_OK;
     }
 
@@ -634,7 +747,6 @@ private:
     std::thread capture_thread_;
     HANDLE init_event_ = nullptr;
     HRESULT init_result_ = E_UNEXPECTED;
-    std::wstring init_error_;
     mutable std::mutex error_mutex_;
     std::wstring last_error_;
 };

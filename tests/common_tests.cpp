@@ -1,11 +1,17 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+
+#include "fyxcam/common/adaptive_quality.hpp"
 #include "fyxcam/common/config.hpp"
 #include "fyxcam/common/instance.hpp"
 #include "fyxcam/common/logging.hpp"
+#include "fyxcam/common/nv12_conversion.hpp"
 #include "fyxcam/common/paths.hpp"
 #include "fyxcam/transport/frame_layout.hpp"
 #include "fyxcam/transport/frame_transport.hpp"
 
-#include <cassert>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -45,7 +51,9 @@ int main() {
     config.device_name = L"FyxCam Test Camera";
     config.source.type = CaptureSourceType::window;
     config.source.window.title_hint = L"Notepad";
+    config.source.webcam.device_name_filter = L"Test Webcam";
     config.capture.cursor = true;
+    config.output.adaptive = false;
     config.validate();
 
     const std::string json = config_to_json(config);
@@ -58,7 +66,9 @@ int main() {
     assert(parsed.output.pixel_format == PixelFormat::nv12);
     assert(parsed.source.type == CaptureSourceType::window);
     assert(parsed.source.window.title_hint == L"Notepad");
+    assert(parsed.source.webcam.device_name_filter == L"Test Webcam");
     assert(parsed.capture.cursor);
+    assert(!parsed.output.adaptive);
 
     bool rejected_invalid_json = false;
     try {
@@ -68,12 +78,93 @@ int main() {
     }
     assert(rejected_invalid_json);
 
-    const std::filesystem::path temp_root = std::filesystem::temp_directory_path() / L"FyxCam.CommonTests";
+    // NV12 conversion is bit-identical between the serial and parallel
+    // implementations, and uses the expected BT.601 black/white levels.
+    {
+        constexpr std::uint32_t width = 8;
+        constexpr std::uint32_t height = 4;
+        constexpr std::uint32_t stride = width * 4;
+        std::vector<std::uint8_t> bgra(width * height * 4);
+        for (std::size_t i = 0; i < bgra.size(); ++i) {
+            bgra[i] = static_cast<std::uint8_t>((i * 53u + 19u) & 0xFFu);
+        }
+        std::vector<std::uint8_t> serial(width * height * 3 / 2);
+        std::vector<std::uint8_t> parallel(width * height * 3 / 2);
+        convert_bgra_to_nv12(bgra.data(), width, height, stride, serial.data());
+        convert_bgra_to_nv12_threadpool(bgra.data(), width, height, stride, parallel.data(), 4);
+        assert(serial == parallel);
+
+        const std::uint8_t black_bgra[] = {0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255};
+        const std::uint8_t white_bgra[] = {255, 255, 255, 255, 255, 255, 255, 255,
+                                           255, 255, 255, 255, 255, 255, 255, 255};
+        std::uint8_t black_nv12[6]{};
+        std::uint8_t white_nv12[6]{};
+        convert_bgra_to_nv12(black_bgra, 2, 2, 8, black_nv12);
+        convert_bgra_to_nv12(white_bgra, 2, 2, 8, white_nv12);
+        assert(black_nv12[0] == 16 && black_nv12[4] == 128 && black_nv12[5] == 128);
+        assert(white_nv12[0] == 235 && white_nv12[4] == 128 && white_nv12[5] == 128);
+    }
+
+    // Adaptive selection keeps the requested format when it fits, prefers a
+    // small resolution reduction at full frame rate when necessary, and falls
+    // back to the safest candidate instead of keeping an impossible format.
+    {
+        OutputConfig requested;
+        requested.width = 2560;
+        requested.height = 1440;
+        requested.fps = 60;
+
+        auto fast_estimator = [](std::uint32_t, std::uint32_t, unsigned* threads) {
+            *threads = 4;
+            return 5.0;
+        };
+        AdaptiveOutputDecision fast = choose_adaptive_output(requested, fast_estimator);
+        assert(!fast.adjusted);
+        assert(fast.selected.width == 2560 && fast.selected.height == 1440 && fast.selected.fps == 60);
+
+        auto constrained_estimator = [](std::uint32_t width, std::uint32_t, unsigned* threads) {
+            *threads = 4;
+            return width >= 2560 ? 20.0 : 9.0;
+        };
+        AdaptiveOutputDecision constrained = choose_adaptive_output(requested, constrained_estimator);
+        assert(constrained.adjusted);
+        assert(constrained.selected.width == 1920);
+        assert(constrained.selected.height == 1080);
+        assert(constrained.selected.fps == 60);
+
+        auto impossible_estimator = [](std::uint32_t, std::uint32_t, unsigned* threads) {
+            *threads = 4;
+            return 100.0;
+        };
+        AdaptiveOutputDecision impossible = choose_adaptive_output(requested, impossible_estimator);
+        assert(impossible.adjusted);
+        assert(impossible.selected.width == 640);
+        assert(impossible.selected.height == 360);
+        assert(impossible.selected.fps == 15);
+    }
+
+    const std::filesystem::path temp_root = std::filesystem::temp_directory_path() / L"FyxCams.CommonTests";
     std::filesystem::create_directories(temp_root);
     const std::filesystem::path config_path = temp_root / L"config.json";
     save_config_file(config_path, parsed);
     const InstanceConfig loaded = load_config_file(config_path);
     assert(loaded.device_name == parsed.device_name);
+    auto replacement = parsed;
+    replacement.device_name = L"Must not overwrite an occupied camera";
+    try {
+        save_config_file(config_path, replacement, ConfigWriteMode::create_new);
+        assert(false && "creating a config must fail if the target already exists");
+    } catch (const ConfigError&) {
+        assert(load_config_file(config_path).device_name == parsed.device_name);
+    }
+    replacement.output.width = 321;
+    replacement.output.pixel_format = PixelFormat::nv12;
+    try {
+        save_config_file(config_path, replacement);
+        assert(false && "invalid NV12 dimensions must fail before replacing a config");
+    } catch (const ConfigError&) {
+        assert(load_config_file(config_path).device_name == parsed.device_name);
+    }
 
     std::cout << "config/log identity tests complete" << std::endl;
 
@@ -103,6 +194,14 @@ int main() {
         std::wcerr << L"transport reader creation failed: " << transport_error << std::endl;
     }
     assert(reader != nullptr);
+    assert(!transport::create_file_backed_writer(test_transport_identity, transport_format, transport_error));
+    auto camera_status = reader->camera_status();
+    assert(camera_status.writer_process_id == GetCurrentProcessId());
+    assert(!camera_status.registered);
+    assert(camera_status.format.fps_numerator == 30);
+    writer->set_camera_registered(true);
+    assert(reader->camera_status().registered);
+    assert(reader->last_frame_index() == 0);
 
     std::vector<std::uint8_t> pixels(transport_format.payload_bytes());
     for (std::size_t i = 0; i < pixels.size(); ++i) {
@@ -133,6 +232,8 @@ int main() {
     std::cout << "payload compare ok" << std::endl;
     assert(frame_copy.width == transport_format.width);
     assert(frame_copy.height == transport_format.height);
+    writer->set_camera_registered(false);
+    assert(!reader->camera_status().registered);
     assert(frame_copy.stride_bytes == transport_format.default_stride());
     assert(frame_copy.pixel_format == PixelFormat::bgra32);
     assert(frame_copy.frame_index == 1);
@@ -155,7 +256,7 @@ int main() {
     std::filesystem::remove(log_path, ec);
     {
         Logger logger;
-        assert(logger.open(log_path, L"FyxCam.CommonTests", LogLevel::trace));
+        assert(logger.open(log_path, L"FyxCams.CommonTests", LogLevel::trace));
         logger.info(L"FyxCam logging test");
         logger.close();
     }

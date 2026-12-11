@@ -45,12 +45,19 @@ struct FrameCopy {
     TransportState state = TransportState::stopped;
 };
 
+struct CameraTransportStatus {
+    DWORD writer_process_id = 0;
+    bool registered = false;
+    VideoFormat format;
+};
+
 class IFrameTransportWriter {
 public:
     virtual ~IFrameTransportWriter() = default;
     virtual HRESULT write_frame(const FrameView& frame) = 0;
     virtual void set_state(TransportState state) = 0;
     virtual void update_heartbeat() = 0;
+    virtual void set_camera_registered(bool) {}
 };
 
 class IFrameTransportReader {
@@ -62,6 +69,7 @@ public:
     // True when the writer's heartbeat is fresh (within ~2 s). Cross-process
     // safe: heartbeat values are machine-global QPC ticks.
     virtual bool writer_alive() const = 0;
+    virtual CameraTransportStatus camera_status() const = 0;
 };
 
 [[nodiscard]] TransportIdentity make_transport_identity(const AppPaths& paths, const std::wstring& instance_id);

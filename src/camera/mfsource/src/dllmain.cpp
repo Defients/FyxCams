@@ -1,4 +1,4 @@
-// FyxCam.MFSource.dll - Media Foundation virtual camera media source.
+// FyxCams.MFSource.dll - Media Foundation virtual camera media source.
 //
 // This DLL is loaded into the Windows Frame Server service (svchost, Local
 // Service, session 0). It must therefore:
@@ -12,8 +12,11 @@
 // process via IMFVirtualCamera::SetItem (see camera_ids.h).
 
 #include "fyxcam/camera/camera_ids.h"
+#include "fyxcam/common/nv12_conversion.hpp"
 #include "fyxcam/transport/frame_transport.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <functional>
@@ -75,65 +78,6 @@ HRESULT copy_string_attribute(IMFAttributes* attributes, REFGUID key, std::wstri
     }
     output.resize(copied);
     return S_OK;
-}
-
-// Converts one BGRA32 frame to NV12 (BT.601 studio swing) in place-ish. The
-// NV12 layout is a full-width Y plane followed by the interleaved UV plane.
-void convert_bgra_to_nv12(
-    const std::uint8_t* bgra,
-    std::uint32_t width,
-    std::uint32_t height,
-    std::uint32_t stride,
-    std::uint8_t* nv12) {
-    std::uint8_t* y_plane = nv12;
-    std::uint8_t* uv_plane = nv12 + static_cast<std::size_t>(width) * height;
-
-    for (std::uint32_t y = 0; y < height; ++y) {
-        const std::uint8_t* row = bgra + static_cast<std::size_t>(y) * stride;
-        std::uint8_t* y_row = y_plane + static_cast<std::size_t>(y) * width;
-        for (std::uint32_t x = 0; x < width; ++x) {
-            const std::uint32_t b = row[x * 4 + 0];
-            const std::uint32_t g = row[x * 4 + 1];
-            const std::uint32_t r = row[x * 4 + 2];
-            y_row[x] = static_cast<std::uint8_t>(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-        }
-    }
-
-    for (std::uint32_t y = 0; y < height; y += 2) {
-        std::uint8_t* uv_row = uv_plane + static_cast<std::size_t>(y / 2) * width;
-        for (std::uint32_t x = 0; x < width; x += 2) {
-            // Average the 2x2 block (clamped at edges for odd dimensions).
-            std::uint32_t b_sum = 0;
-            std::uint32_t g_sum = 0;
-            std::uint32_t r_sum = 0;
-            std::uint32_t count = 0;
-            for (std::uint32_t dy = 0; dy < 2; ++dy) {
-                const std::uint32_t sy = y + dy;
-                if (sy >= height) {
-                    continue;
-                }
-                const std::uint8_t* row = bgra + static_cast<std::size_t>(sy) * stride;
-                for (std::uint32_t dx = 0; dx < 2; ++dx) {
-                    const std::uint32_t sx = x + dx;
-                    if (sx >= width) {
-                        continue;
-                    }
-                    b_sum += row[sx * 4 + 0];
-                    g_sum += row[sx * 4 + 1];
-                    r_sum += row[sx * 4 + 2];
-                    ++count;
-                }
-            }
-            if (count == 0) {
-                count = 1;
-            }
-            const std::uint32_t b = b_sum / count;
-            const std::uint32_t g = g_sum / count;
-            const std::uint32_t r = r_sum / count;
-            uv_row[x] = static_cast<std::uint8_t>(((-38 * static_cast<int>(r) - 74 * static_cast<int>(g) + 112 * static_cast<int>(b) + 128) >> 8) + 128);
-            uv_row[x + 1] = static_cast<std::uint8_t>(((112 * static_cast<int>(r) - 94 * static_cast<int>(g) - 18 * static_cast<int>(b) + 128) >> 8) + 128);
-        }
-    }
 }
 
 class FyxCamMediaSource;
@@ -387,40 +331,87 @@ public:
         }
 
         const std::size_t y_bytes = static_cast<std::size_t>(width_) * height_;
-        bool have_frame = false;
+        const std::size_t frame_bytes = y_bytes + y_bytes / 2;
+        if (output_bytes < frame_bytes) {
+            return E_UNEXPECTED;
+        }
+
         if (transport_reader_) {
             const bool writer_alive = transport_reader_->writer_alive();
             if (!writer_alive && frame_state_ != FrameState::writer_dead) {
                 frame_state_ = FrameState::writer_dead;
                 dll_debug_log("transport writer heartbeat stale; producing black frames");
             }
-            if (writer_alive &&
-                SUCCEEDED(transport_reader_->read_latest(frame_copy_)) &&
-                frame_copy_.width == width_ && frame_copy_.height == height_ &&
-                frame_copy_.pixel_format == fyxcam::PixelFormat::bgra32 &&
-                frame_copy_.payload.size() >= static_cast<std::size_t>(width_) * height_ * 4u) {
-                have_frame = true;
-                if (frame_state_ != FrameState::real_frames) {
-                    frame_state_ = FrameState::real_frames;
-                    dll_debug_log("real frames flowing from transport");
+
+            if (writer_alive) {
+                bool format_mismatch = false;
+                // If no new source frame has been published, skip the large
+                // BGRA transport copy entirely and repeat the cached NV12
+                // output. This is both the low-latency camera behavior and a
+                // major CPU saving on static or lower-motion desktops.
+                const std::uint64_t latest_index = transport_reader_->last_frame_index();
+                if (!cached_frame_valid_ || latest_index != cached_frame_index_) {
+                    const HRESULT read_result = transport_reader_->read_latest(frame_copy_);
+                    if (SUCCEEDED(read_result)) {
+                        const bool valid_frame =
+                            frame_copy_.width == width_ && frame_copy_.height == height_ &&
+                            frame_copy_.pixel_format == fyxcam::PixelFormat::bgra32 &&
+                            frame_copy_.payload.size() >= static_cast<std::size_t>(width_) * height_ * 4u;
+                        if (valid_frame) {
+                            if (cached_nv12_frame_.size() != frame_bytes) {
+                                try {
+                                    cached_nv12_frame_.resize(frame_bytes);
+                                } catch (const std::bad_alloc&) {
+                                    return E_OUTOFMEMORY;
+                                }
+                            }
+                            fyxcam::convert_bgra_to_nv12_threadpool(
+                                frame_copy_.payload.data(),
+                                width_,
+                                height_,
+                                frame_copy_.stride_bytes,
+                                cached_nv12_frame_.data(),
+                                fyxcam::nv12_conversion_thread_count(width_, height_));
+                            cached_frame_index_ = frame_copy_.frame_index;
+                            cached_frame_valid_ = true;
+                            transient_read_failures_ = 0;
+                            if (frame_state_ != FrameState::real_frames) {
+                                frame_state_ = FrameState::real_frames;
+                                dll_debug_log("real frames flowing from transport");
+                            }
+                        } else {
+                            format_mismatch = true;
+                            if (frame_state_ != FrameState::format_mismatch) {
+                                frame_state_ = FrameState::format_mismatch;
+                                dll_debug_log("transport frame format does not match camera media type; producing black frames");
+                            }
+                        }
+                    } else {
+                        // A seqlock reader can lose a race while a large frame
+                        // is being written. Repeating the previous complete
+                        // frame is correct camera behavior; substituting black
+                        // for a transient read failure is what users perceive
+                        // as flicker.
+                        ++transient_read_failures_;
+                        if (transient_read_failures_ == 1) {
+                            dll_debug_log("transport read contention; repeating last complete frame");
+                        }
+                    }
+                }
+
+                if (cached_frame_valid_ && !format_mismatch) {
+                    std::memcpy(output, cached_nv12_frame_.data(), frame_bytes);
+                    return S_OK;
                 }
             }
         }
 
-        if (!have_frame) {
-            // Neutral black in NV12: Y=16, U=V=128.
-            std::memset(output, 16, y_bytes);
-            std::memset(output + y_bytes, 128, y_bytes / 2);
-            return S_OK;
-        }
-
-        convert_bgra_to_nv12(
-            frame_copy_.payload.data(),
-            width_,
-            height_,
-            frame_copy_.stride_bytes,
-            output);
-        return output_bytes >= y_bytes + y_bytes / 2 ? S_OK : E_UNEXPECTED;
+        // Neutral black in NV12: Y=16, U=V=128. This remains the standby
+        // behavior before the first complete frame and after the writer is
+        // genuinely dead rather than merely contended.
+        std::memset(output, 16, y_bytes);
+        std::memset(output + y_bytes, 128, y_bytes / 2);
+        return S_OK;
     }
 
     // IMFMediaEventGenerator
@@ -575,12 +566,16 @@ private:
     bool shutdown_ = false;
     bool new_stream_sent_ = false;
     ComPtr<IMFAttributes> source_attributes_;
-    enum class FrameState { black, real_frames, writer_dead };
+    enum class FrameState { black, real_frames, writer_dead, format_mismatch };
     FrameState frame_state_ = FrameState::black;
     bool transport_open_failure_logged_ = false;
     std::uint32_t transport_retry_count_ = 0;
     std::unique_ptr<fyxcam::transport::IFrameTransportReader> transport_reader_;
     fyxcam::transport::FrameCopy frame_copy_;
+    std::vector<std::uint8_t> cached_nv12_frame_;
+    std::uint64_t cached_frame_index_ = 0;
+    bool cached_frame_valid_ = false;
+    std::uint32_t transient_read_failures_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -748,7 +743,7 @@ HRESULT write_registry_string(HKEY key, const wchar_t* value_name, const wchar_t
 
 // Machine-wide COM registration. Frame Server (Local Service) can only load
 // virtual camera media sources registered under HKLM, so this requires the
-// caller to be elevated; FyxCam.Install performs the one-time install.
+// caller to be elevated; FyxCams.Install performs the one-time install.
 HRESULT __stdcall DllRegisterServer() {
     wchar_t module_path[MAX_PATH * 2]{};
     HMODULE self = nullptr;

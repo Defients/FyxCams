@@ -135,7 +135,7 @@ public:
         file_ = CreateFileW(
             identity.backing_file.c_str(),
             GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_SHARE_READ,
             security.get(),
             CREATE_ALWAYS,
             FILE_ATTRIBUTE_NORMAL,
@@ -233,6 +233,10 @@ public:
         std::atomic_thread_fence(std::memory_order_release);
         InterlockedIncrement64(sequence); // odd -> even: publication complete
         return S_OK;
+    }
+
+    void set_camera_registered(bool registered) override {
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(&header_->camera_registered), registered ? 1 : 0);
     }
 
     void set_state(TransportState state) override {
@@ -403,6 +407,15 @@ public:
             return 0;
         }
         return read_frame_index(header_);
+    }
+
+    CameraTransportStatus camera_status() const override {
+        CameraTransportStatus status;
+        status.writer_process_id = header_->writer_process_id;
+        status.registered = header_->camera_registered == 1;
+        status.format = {header_->width, header_->height, header_->fps_numerator,
+                         header_->fps_denominator, static_cast<PixelFormat>(header_->pixel_format)};
+        return status;
     }
 
     bool writer_alive() const override {

@@ -46,11 +46,14 @@ struct alignas(8) FrameHeader {
     volatile std::int64_t source_timestamp_100ns;
 
     char instance_id_utf8[frame_transport_instance_id_bytes];
-    std::uint8_t reserved[96];
+    // Zero in older producers. Set after IMFVirtualCamera::Start succeeds.
+    volatile std::uint32_t camera_registered;
+    std::uint8_t reserved[92];
 };
 
 static_assert(sizeof(FrameHeader) == frame_transport_header_size);
 static_assert(offsetof(FrameHeader, sequence) == 56);
 static_assert(offsetof(FrameHeader, instance_id_utf8) == 96);
+static_assert(offsetof(FrameHeader, camera_registered) == 160);
 
 } // namespace fyxcam::transport

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <windows.h>
+#include <objbase.h>
 
 namespace fyxcam {
 namespace {
@@ -538,6 +539,9 @@ InstanceConfig parse_config_json(std::string_view json_text) {
             config.source.window.title_hint = string_field(*window, "titleHint", L"", L"source.window");
             config.source.window.process_name = string_field(*window, "processName", L"", L"source.window");
         }
+        if (const JsonValue* webcam = object_field(*source, "webcam", L"source")) {
+            config.source.webcam.device_name_filter = string_field(*webcam, "deviceNameFilter", L"", L"source.webcam");
+        }
     }
 
     if (const JsonValue* output = object_field(root, "output", L"$")) {
@@ -545,6 +549,7 @@ InstanceConfig parse_config_json(std::string_view json_text) {
         config.output.height = static_cast<std::uint32_t>(number_field(*output, "height", 1080, L"output"));
         config.output.fps = static_cast<std::uint32_t>(number_field(*output, "fps", 60, L"output"));
         config.output.pixel_format = parse_pixel_format(string_field(*output, "pixelFormat", L"bgra32", L"output"));
+        config.output.adaptive = bool_field(*output, "adaptive", true, L"output");
     }
 
     if (const JsonValue* capture = object_field(root, "capture", L"$")) {
@@ -587,13 +592,17 @@ std::string config_to_json(const InstanceConfig& config) {
     output << "      \"hwnd\": " << static_cast<std::uint64_t>(config.source.window.hwnd) << ",\n";
     output << "      \"titleHint\": \"" << escape_json_string(utf8_from_wide(config.source.window.title_hint)) << "\",\n";
     output << "      \"processName\": \"" << escape_json_string(utf8_from_wide(config.source.window.process_name)) << "\"\n";
+    output << "    },\n";
+    output << "    \"webcam\": {\n";
+    output << "      \"deviceNameFilter\": \"" << escape_json_string(utf8_from_wide(config.source.webcam.device_name_filter)) << "\"\n";
     output << "    }\n";
     output << "  },\n";
     output << "  \"output\": {\n";
     output << "    \"width\": " << config.output.width << ",\n";
     output << "    \"height\": " << config.output.height << ",\n";
     output << "    \"fps\": " << config.output.fps << ",\n";
-    output << "    \"pixelFormat\": \"" << escape_json_string(utf8_from_wide(pixel_format_name(config.output.pixel_format))) << "\"\n";
+    output << "    \"pixelFormat\": \"" << escape_json_string(utf8_from_wide(pixel_format_name(config.output.pixel_format))) << "\",\n";
+    output << "    \"adaptive\": " << (config.output.adaptive ? "true" : "false") << "\n";
     output << "  },\n";
     output << "  \"capture\": {\n";
     output << "    \"cursor\": " << (config.capture.cursor ? "true" : "false") << "\n";
@@ -620,29 +629,38 @@ InstanceConfig load_config_file(const std::filesystem::path& path) {
     return parse_config_json(contents.str());
 }
 
-void save_config_file(const std::filesystem::path& path, const InstanceConfig& config) {
+void save_config_file(const std::filesystem::path& path, const InstanceConfig& config, ConfigWriteMode mode) {
     config.validate();
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path());
     }
 
-    std::filesystem::path temporary_path = path;
-    temporary_path += L".tmp";
+    GUID unique_id{};
+    wchar_t suffix[39]{};
+    if (FAILED(CoCreateGuid(&unique_id)) || !StringFromGUID2(unique_id, suffix, static_cast<int>(std::size(suffix)))) {
+        throw ConfigError("unable to allocate a temporary config filename");
+    }
+    auto temporary_path = path;
+    temporary_path += std::wstring(suffix) + L".tmp";
 
-    {
+    try {
         std::ofstream output(temporary_path, std::ios::binary | std::ios::trunc);
         if (!output) {
             throw ConfigError("unable to write temporary FyxCam config file: " + temporary_path.string());
         }
         output << config_to_json(config);
-        output.flush();
+        output.close();
         if (!output) {
             throw ConfigError("unable to flush temporary FyxCam config file: " + temporary_path.string());
         }
-    }
-
-    if (!MoveFileExW(temporary_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        throw ConfigError("unable to atomically replace FyxCam config file, Win32 error " + std::to_string(GetLastError()));
+        const DWORD flags = MOVEFILE_WRITE_THROUGH | (mode == ConfigWriteMode::replace ? MOVEFILE_REPLACE_EXISTING : 0);
+        if (!MoveFileExW(temporary_path.c_str(), path.c_str(), flags)) {
+            throw ConfigError("unable to save FyxCams config, Win32 error " + std::to_string(GetLastError()));
+        }
+    } catch (...) {
+        std::error_code cleanup_error;
+        std::filesystem::remove(temporary_path, cleanup_error);
+        throw;
     }
 }
 

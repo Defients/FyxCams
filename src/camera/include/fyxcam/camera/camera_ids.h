@@ -3,7 +3,7 @@
 #include <guiddef.h>
 
 // COM class ID of the FyxCam media source activate object. This CLSID is
-// registered machine-wide under HKLM\SOFTWARE\Classes\CLSID by FyxCam.Install
+// registered machine-wide under HKLM\SOFTWARE\Classes\CLSID by FyxCams.Install
 // and passed to MFCreateVirtualCamera as the source identifier.
 // {5F1A8C42-9D3E-4B7A-A2E1-6C8D4F5B9A30}
 inline constexpr GUID CLSID_FyxCamMediaSourceActivate =

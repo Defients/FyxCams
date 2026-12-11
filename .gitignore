@@ -9,3 +9,6 @@ out/
 /0/
 /2/
 *.bmp
+
+# generated release packages
+dist/
